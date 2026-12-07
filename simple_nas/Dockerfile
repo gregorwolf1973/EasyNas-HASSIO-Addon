@@ -43,16 +43,19 @@ RUN apk add --no-cache restic rclone \
     || echo "WARNING: restic/rclone unavailable - external backups will be disabled at runtime"
 
 # Install Python packages
-RUN pip3 install --break-system-packages flask psutil waitress
+RUN pip3 install --break-system-packages flask==3.1.3 werkzeug==3.1.9 jinja2==3.1.6 itsdangerous==2.2.0 click==8.5.1 markupsafe==3.0.4 blinker==1.9.0 psutil==7.2.2 waitress==3.0.2
 # WebDAV (webdav_enabled): WsgiDAV ohne seine Abhaengigkeiten passlib/bcrypt - die braucht nur seine
 # htpasswd-Anmeldung, Simple NAS meldet gegen die Samba-Benutzer an. Jinja2 kommt mit Flask.
 RUN pip3 install --break-system-packages --no-deps wsgidav==4.3.5 defusedxml==0.7.1 json5==0.17.3
 # FTP (ftp_enabled) fuer Geraete, die nur FTP koennen; asyncore/asynchat fehlen seit Python 3.12
 RUN pip3 install --break-system-packages --no-deps pyftpdlib==2.2.0 pyasyncore==1.0.5 pyasynchat==1.0.5
 
-# Install wsdd (WS-Discovery for Windows 10+) directly from GitHub
-RUN curl -sSL https://raw.githubusercontent.com/christgau/wsdd/master/src/wsdd.py \
-    -o /usr/local/bin/wsdd && chmod +x /usr/local/bin/wsdd
+# Install wsdd (WS-Discovery for Windows 10+, MIT) from GitHub, pinned to one commit (christgau/wsdd
+# master of 2026-12-07, wsdd 0.9 plus later fixes) and checked against its sha256
+RUN curl -sSL https://raw.githubusercontent.com/christgau/wsdd/5b9211154abe74ddc00f24d76b494596bed45a35/src/wsdd.py \
+    -o /usr/local/bin/wsdd \
+    && echo "de304de201cc930685f8aa42ccb1ef34744441994d8d765c6b82bd5ab356b220  /usr/local/bin/wsdd" | sha256sum -c - \
+    && chmod +x /usr/local/bin/wsdd
 
 # Create required directories
 RUN mkdir -p /etc/samba /var/log/samba /var/run/samba /data/shares /data/mounts \

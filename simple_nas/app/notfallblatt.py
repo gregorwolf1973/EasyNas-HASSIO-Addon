@@ -14,6 +14,7 @@ Pure function, no Flask: render(job, lang, now) -> HTML string.
 """
 import copy
 import html
+import re
 
 import remote_backup as rb
 
@@ -92,6 +93,7 @@ TEXT = {
         "ph_pw": "rclone obscure: Passwort des Anbieters", "ph_archpw": "rclone obscure: Archiv-Passwort (2.)",
         "ph_secret": "geheim – beim Anbieter nachsehen", "ph_key": "privater Schlüssel, eine Zeile mit \\n",
         "target_dir": "wiederhergestellt",
+        "only_first": "oder nur den ersten Quellordner (statt der vollständigen Wiederherstellung oben):",
     },
     "en": {
         "title": "Emergency sheet", "made": "Created {d} by Simple NAS · job ID {id}",
@@ -139,6 +141,7 @@ TEXT = {
         "ph_pw": "rclone obscure: provider password", "ph_archpw": "rclone obscure: archive password (2.)",
         "ph_secret": "secret – look it up at the provider", "ph_key": "private key, one line with \\n",
         "target_dir": "restored",
+        "only_first": "or only the first source folder (instead of the full restore above):",
     },
 }
 
@@ -196,19 +199,35 @@ def _masked_job(job, tx):
     return j
 
 
+_SAFE_ARG = re.compile(r"[\w@%+=:,./-]+")
+
+
+def _q(value):
+    """Shell argument: left as is when harmless, else in double quotes (works in sh and in cmd,
+    unlike single quotes), with the characters sh would still expand escaped."""
+    value = str(value)
+    if _SAFE_ARG.fullmatch(value):
+        return value
+    return _dq(value)
+
+
+def _dq(value):
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", str(value)) + '"'
+
+
 def _manual_block(job, tx):
     prov = (job.get("target") or {}).get("provider")
     out = [f"<h3>{_e(tx['manual_title'])}</h3>"]
     target_dir = tx["target_dir"]
     engine = job.get("engine")
     sources = job.get("sources") or []
-    include = f"restore latest --target ./{target_dir} --include {sources[0]}" if sources else ""
+    include = f"restore latest --target ./{target_dir} --include {_q(sources[0])}" if sources else ""
     if prov == "local" and engine == "restic":
         # A local repository needs no rclone at all.
         path = rb._base(job)
-        cmds = (f"restic -r \"{path}\" snapshots\n"
-                f"restic -r \"{path}\" restore latest --target ./{target_dir}"
-                + (f"\nrestic -r \"{path}\" {include}" if include else ""))
+        cmds = (f"restic -r {_dq(path)} snapshots\n"
+                f"restic -r {_dq(path)} restore latest --target ./{target_dir}"
+                + (f"\n# {tx['only_first']}\nrestic -r {_dq(path)} {include}" if include else ""))
         out.append(f"<pre>{_e(cmds)}</pre>")
         return "".join(out)
     if prov == "local" and not job.get("encrypt"):
@@ -221,14 +240,14 @@ def _manual_block(job, tx):
     conf = rb.build_rclone_conf(m, obscure=lambda s: s).strip()
     out.append(f"<p>{tx['manual_intro']}</p><pre>{_e(conf)}</pre><p>{tx['manual_cmds']}</p>")
     if engine == "restic":
-        repo = rb.restic_repo(m)
+        repo = _q(rb.restic_repo(m))
         cmds = ("export RCLONE_CONFIG=notfall.conf\n"
                 f"restic -r {repo} snapshots\n"
                 f"restic -r {repo} ls latest /\n"
                 f"restic -r {repo} restore latest --target ./{target_dir}"
-                + (f"\nrestic -r {repo} {include}" if include else ""))
+                + (f"\n# {tx['only_first']}\nrestic -r {repo} {include}" if include else ""))
     else:
-        root = rb.rclone_root(m)
+        root = _q(rb.rclone_root(m))
         cmds = ("export RCLONE_CONFIG=notfall.conf\n"
                 f"rclone lsd {root}\n"
                 f"rclone copy {root} ./{target_dir} --exclude \"/{rb.VERSIONS_DIR}/**\" --progress")

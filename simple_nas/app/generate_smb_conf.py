@@ -2,6 +2,7 @@
 """Generate /etc/samba/smb.conf from shares.json and system config."""
 import errno, json, os, re, sys
 
+import mountcheck
 from services import offers
 
 
@@ -47,6 +48,11 @@ def share_available(path, mounted_points):
     the container overlay before the drive was mounted, then got hidden by
     the live filesystem after the mount.
     """
+    # /media is a bind mount of the host folder and always listed in /proc/mounts, so below it only
+    # the drives from mounts.json can tell that one is missing right now
+    if mountcheck.under_missing_mount(path, mountcheck.known_mountpoints(DATA_DIR), mounted_points):
+        return False
+
     needs_real_mount = path.startswith("/media/") or path.startswith("/mnt/")
 
     if needs_real_mount:
@@ -125,8 +131,13 @@ def recycle_enabled():
         return True   # on unless switched off in the Settings tab
     return not isinstance(saved, dict) or bool(saved.get("enabled", True))
 
-workgroup = sys.argv[1] if len(sys.argv) > 1 else "WORKGROUP"
-nas_name  = sys.argv[2] if len(sys.argv) > 2 else "SimpleNAS"
+def clean(value):
+    """smb.conf is line based: a newline or control character in a value would add parameters."""
+    return re.sub(r"[\x00-\x1f\x7f\u2028\u2029]", " ", str(value)).strip()
+
+
+workgroup = clean(sys.argv[1]) if len(sys.argv) > 1 else "WORKGROUP"
+nas_name  = clean(sys.argv[2]) if len(sys.argv) > 2 else "SimpleNAS"
 smb_port  = int(sys.argv[3]) if len(sys.argv) > 3 else 445
 
 shares, users, groups = [], [], []
@@ -197,13 +208,13 @@ for share in smb_off:
     conf += f"# [{share.get('name', 'share')}] - SMB switched off for this share\n\n"
 
 for share in shares:
-    name         = share.get("name", "share")
-    path         = share.get("path", "/data/shares")
+    name         = clean(share.get("name", "share")).replace("]", "_")
+    path         = clean(share.get("path", "/data/shares"))
     public       = share.get("public", False)
     writable     = share.get("writable", True)
-    comment      = share.get("comment", "")
-    valid_users  = share.get("users", [])
-    valid_groups = share.get("groups", [])
+    comment      = clean(share.get("comment", ""))
+    valid_users  = [clean(u) for u in (share.get("users") or []) if clean(u)]
+    valid_groups = [clean(g) for g in (share.get("groups") or []) if clean(g)]
     timemachine  = bool(share.get("timemachine")) and writable
 
     available = share_available(path, mounted_points)

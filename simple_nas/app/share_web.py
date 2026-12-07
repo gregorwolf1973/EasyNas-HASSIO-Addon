@@ -143,6 +143,23 @@ def content_disposition(filename, inline=False):
             f"filename*=UTF-8''{quote(filename, safe='')}")
 
 
+def confined(root, rel):
+    """safepath.resolve_within for client-supplied paths below a link root:
+    additionally refuses hidden or .part parts anywhere in the path. The link
+    root itself may be named anything; only the client's part is checked."""
+    if sharing_store.hidden_part(rel):
+        raise safepath.PathError("hidden path part")
+    return safepath.resolve_within(root, rel)
+
+
+def protect_cache(link, resp):
+    """Files behind a password or account must not be kept by browsers' shared
+    caches or a CDN in front of the site."""
+    if link.get("access") != "public":
+        resp.headers["Cache-Control"] = "private, no-store"
+    return resp
+
+
 def fmt_size(n):
     if n is None:
         return ""
@@ -172,11 +189,13 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         try:
             import json
             os.makedirs(data_dir, exist_ok=True)
-            with open(auth_file, "w") as f:
+            fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
                 json.dump({"secret_key": key}, f)
         except OSError:
             pass
     app.secret_key = key
+    sharing_store.secure_files()
     app.config.update(
         SESSION_COOKIE_NAME="nas_share",
         SESSION_COOKIE_HTTPONLY=True,
@@ -526,7 +545,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
 
     def listing(link, sub):
         root = link["_real_root"]
-        cur = safepath.resolve_within(root, sub)
+        cur = confined(root, sub)
         if not os.path.isdir(cur):
             abort(404)
         office = collabora_opener(link)
@@ -597,7 +616,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         root = link["_real_root"]
         if not link.get("allow_subdirs", True):
             sub = ""
-        base = safepath.resolve_within(root, sub)
+        base = confined(root, sub)
         mode = sharing_store.upload_subdir_of(link)
         if mode == "by-date":
             base = os.path.join(base, datetime.date.today().isoformat())
@@ -616,7 +635,12 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
             raise sharing_store.ShareError("err_too_big")
         if quota and used + declared_len > quota:
             raise sharing_store.ShareError("err_quota")
-        fd, tmp = tempfile.mkstemp(prefix=".upload-", suffix=".part", dir=folder)
+        reserved = sharing_store.reserve_upload(link["id"], declared_len, quota)
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".upload-", suffix=".part", dir=folder)
+        except BaseException:
+            sharing_store.release_upload(link["id"], reserved)
+            raise
         written = 0
         try:
             with os.fdopen(fd, "wb") as out:
@@ -652,6 +676,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
                 pass
             return final, written
         finally:
+            sharing_store.release_upload(link["id"], reserved)
             if tmp and os.path.exists(tmp):
                 try:
                     os.unlink(tmp)
@@ -750,7 +775,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         if name.startswith(".") or name.endswith(".part") or os.path.islink(lexical):
             abort(404)
         try:
-            target = safepath.resolve_within(root, rel)
+            target = confined(root, rel)
         except safepath.PathError:
             abort(404)
         if target == safepath.real(root) or not os.path.lexists(target):
@@ -847,7 +872,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         elif not link.get("allow_subdirs", True) and "/" in sub.strip("/"):
             abort(404)
         try:
-            fp = safepath.resolve_within(link["_real_root"], sub)
+            fp = confined(link["_real_root"], sub)
         except safepath.PathError:
             abort(404)
         base = os.path.basename(fp)
@@ -867,6 +892,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         resp = send_file(fp, as_attachment=True, conditional=True, download_name=os.path.basename(fp))
         resp.headers["Content-Disposition"] = content_disposition(os.path.basename(fp))
         resp.headers["X-Accel-Buffering"] = "no"
+        protect_cache(link, resp)
         return resp
 
     @app.route("/s/<token>/zip", defaults={"sub": ""})
@@ -878,7 +904,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         if sub and not link.get("allow_subdirs", True):
             abort(404)
         try:
-            folder = safepath.resolve_within(link["_real_root"], sub)
+            folder = confined(link["_real_root"], sub)
         except safepath.PathError:
             abort(404)
         if not os.path.isdir(folder):
@@ -909,6 +935,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
                          as_attachment=not inline, conditional=True, download_name=os.path.basename(fp))
         resp.headers["Content-Disposition"] = content_disposition(os.path.basename(fp), inline=inline)
         resp.headers["X-Accel-Buffering"] = "no"
+        protect_cache(link, resp)
         return resp
 
     # ── Collabora Online (WOPI) ─────────────────────────────────────────────
@@ -1045,7 +1072,7 @@ def create_share_app(opt, load_shares, share_roots, data_dir):
         if link.get("file") and claims["p"] != link["file"]:
             return None, wopi_fail(404, "path", claims)
         try:
-            path = safepath.resolve_within(root, claims["p"])
+            path = confined(root, claims["p"])
         except safepath.PathError:
             return None, wopi_fail(404, "path", claims)
         base = os.path.basename(path)

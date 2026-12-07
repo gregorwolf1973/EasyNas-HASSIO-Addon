@@ -12,6 +12,7 @@ import re
 import shutil
 import time
 import socket
+import stat
 import threading
 from datetime import timedelta
 from flask import Flask, jsonify, request, render_template, session, redirect, url_for
@@ -312,36 +313,72 @@ def load_json(path, default):
     try:
         with open(path) as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        # unreadable or half-written: keep going with the default, but say so
+        print(f"[JSON] {path} nicht lesbar ({type(e).__name__}: {e}) - Vorgabe wird benutzt", flush=True)
         return default
 
-_backup_lock = False
+# One lock for every read-modify-write of the settings files (shares, users,
+# groups, mounts, backup jobs). Re-entrant so a handler may call another one.
+_store_lock = threading.RLock()
+_write_lock = threading.Lock()          # serialises the file replace itself
+_auto_backup_lock = threading.Lock()
+
+
+def _locked(fn):
+    """Run a request handler under _store_lock (decorate below @app.route)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with _store_lock:
+            return fn(*a, **kw)
+    return wrapper
+
+def _private(path):
+    """Settings copies hold password hashes and the session key: owner only."""
+    try:
+        os.chmod(path, 0o700 if os.path.isdir(path) else 0o600)
+    except OSError:
+        pass
+
 
 def _copy_data_to(dest_dir):
     """Copy all settings from /data to dest_dir."""
     import time
-    os.makedirs(dest_dir, exist_ok=True)
+    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    _private(dest_dir)
     with open(os.path.join(dest_dir, "meta.json"), "w") as f:
         json.dump({"timestamp": time.time()}, f)
+    _private(os.path.join(dest_dir, "meta.json"))
     for fname in ("shares.json", "users.json", "groups.json",
                   "mounts.json", "backups.json", "admin_auth.json",
                   "file_access.json", "share_links.json", "share_accounts.json", "share_auth.json",
                   "crowdsec_setup.json", "recycle.json"):
         src = os.path.join(DATA_DIR, fname)
         if os.path.exists(src):
-            shutil.copy2(src, os.path.join(dest_dir, fname))
+            dst = os.path.join(dest_dir, fname)
+            shutil.copy2(src, dst)
+            _private(dst)
     # External backup jobs: without them (and the archive password in them)
     # a reinstall would leave the restic archive unreadable.
     rb_src = os.path.join(DATA_DIR, "remote_backup", "jobs.json")
     if os.path.exists(rb_src):
-        os.makedirs(os.path.join(dest_dir, "remote_backup"), mode=0o700, exist_ok=True)
-        shutil.copy2(rb_src, os.path.join(dest_dir, "remote_backup", "jobs.json"))
+        rb_dir = os.path.join(dest_dir, "remote_backup")
+        os.makedirs(rb_dir, mode=0o700, exist_ok=True)
+        _private(rb_dir)
+        shutil.copy2(rb_src, os.path.join(rb_dir, "jobs.json"))
+        _private(os.path.join(rb_dir, "jobs.json"))
     samba_src = os.path.join(DATA_DIR, "samba")
     if os.path.isdir(samba_src):
         samba_dst = os.path.join(dest_dir, "samba")
-        os.makedirs(samba_dst, exist_ok=True)
+        os.makedirs(samba_dst, mode=0o700, exist_ok=True)
+        _private(samba_dst)
         for f in os.listdir(samba_src):
             shutil.copy2(os.path.join(samba_src, f), os.path.join(samba_dst, f))
+            _private(os.path.join(samba_dst, f))
 
 def _restore_from(src_dir):
     """Restore settings from src_dir to /data."""
@@ -372,20 +409,37 @@ def _mirroring_enabled():
 
 def _auto_backup():
     """Sync /data to auto-backup slot (reinstall-safe, always overwritten)."""
-    global _backup_lock
-    if _backup_lock:
+    if not _auto_backup_lock.acquire(blocking=False):
         return
-    _backup_lock = True
     try:
         _copy_data_to(CONFIG_AUTO_DIR)
     except Exception as e:
         print(f"[SETTINGS-BACKUP] Auto-backup error: {e}", flush=True)
     finally:
-        _backup_lock = False
+        _auto_backup_lock.release()
 
 def save_json(path, data, mirror=True):
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    """Write atomically: temp file next to the target, then os.replace, so a
+    reader never sees a half-written file. The mode of an existing file is kept;
+    admin_auth.json (hash + session key) is created owner-only."""
+    path = str(path)
+    with _write_lock:
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            mode = 0o600 if os.path.basename(path) == "admin_auth.json" else 0o644
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+                json.dump(data, f, indent=2)
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     # Auto-sync to reinstall-safe location after every settings change.
     # mirror=False for things written per request (download counters).
     if mirror and _mirroring_enabled() and \
@@ -414,7 +468,11 @@ def backup_samba_passwords():
 
 def reload_samba():
     """Regenerate smb.conf and signal smbd to reload. Restart if needed."""
-    subprocess.run(["python3", "/app/generate_smb_conf.py", WORKGROUP, NAS_NAME, SMB_PORT], check=False)
+    try:
+        subprocess.run(["python3", "/app/generate_smb_conf.py", WORKGROUP, NAS_NAME, SMB_PORT],
+                       check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        print("[SAMBA] generate_smb_conf.py haengt (Laufwerk?) - Abbruch nach 60 s", flush=True)
     # Try smbcontrol first
     try:
         rc = subprocess.run(["smbcontrol", "smbd", "reload-config"],
@@ -423,7 +481,7 @@ def reload_samba():
         rc = 1
     if rc != 0:
         # smbcontrol failed - try HUP signal
-        rc2 = subprocess.run(["pkill", "-HUP", "smbd"], capture_output=True).returncode
+        rc2 = subprocess.run(["pkill", "-HUP", "smbd"], capture_output=True, timeout=10).returncode
         if rc2 != 0:
             # smbd not running at all - restart it
             subprocess.Popen(["smbd", "--foreground", "--no-process-group"],
@@ -751,7 +809,26 @@ def get_proc_mounts_fstypes():
         pass
     return out
 
+LSBLK_TIMEOUT = 10
+_PROBE_CACHE = {}          # dev_path -> (time, fstype)
+_PROBE_TTL = 30            # seconds; /api/drives is polled, a probe may take 9 s on a dead drive
+
+
 def probe_fstype(dev_path):
+    """probe_fstype_uncached(), remembered for _PROBE_TTL seconds per device."""
+    now = time.time()
+    hit = _PROBE_CACHE.get(dev_path)
+    if hit and now - hit[0] < _PROBE_TTL:
+        return hit[1]
+    result = _probe_fstype_uncached(dev_path)
+    _PROBE_CACHE[dev_path] = (now, result)
+    if len(_PROBE_CACHE) > 256:
+        for k in [k for k, v in _PROBE_CACHE.items() if now - v[0] >= _PROBE_TTL]:
+            _PROBE_CACHE.pop(k, None)
+    return result
+
+
+def _probe_fstype_uncached(dev_path):
     """Detect filesystem type when lsblk's FSTYPE column is empty.
     Tries blkid → blkid -p → file -sL. Note: HA-OS often blocks raw block
     reads with EPERM, so all of these may return nothing for unmounted
@@ -786,8 +863,11 @@ def list_block_devices():
         result = subprocess.run(
             ["lsblk", "-J", "-o",
              "NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,VENDOR,HOTPLUG,RM"],
-            capture_output=True, text=True, check=True)
+            capture_output=True, text=True, check=True, timeout=LSBLK_TIMEOUT)
         return json.loads(result.stdout).get("blockdevices", [])
+    except subprocess.TimeoutExpired:
+        print(f"[DRIVES] lsblk antwortet nicht innerhalb von {LSBLK_TIMEOUT} s (haengendes Laufwerk?)", flush=True)
+        return []
     except Exception:
         return []
 
@@ -1008,8 +1088,40 @@ def api_drive_smart(name):
 MOUNT_FIFO   = "/tmp/mount_cmd"
 MOUNT_RESULT = "/tmp/mount_result"
 
+def _helper_arg_ok(value):
+    """The FIFO protocol is one line, fields split at '|'. A newline would start
+    a second helper command, so none of these may appear in an argument."""
+    return not any(c in str(value) for c in ("\n", "\r", "|", "\x00"))
+
+
+# The helper is one sequential shell loop with a single result file. Only one
+# request may use it at a time, and after a timeout the late answer must not
+# be mistaken for the answer to the next command.
+_HELPER_LOCK = threading.Lock()
+_HELPER_STATE = {"timed_out": False}
+_HELPER_BUSY_WAIT = 60          # seconds to wait for a helper still busy with an earlier command
+MOUNT_TIMEOUT = 120             # mount tries up to eight file system types, ntfs3 then ntfs-3g
+
+
 def _helper_call(action, arg1="", arg2="", arg3="", timeout=20):
+    for a in (action, arg1, arg2, arg3):
+        if not _helper_arg_ok(a):
+            return 1, "Ungültiges Zeichen im Argument"
+    with _HELPER_LOCK:
+        return _helper_call_locked(action, arg1, arg2, arg3, timeout)
+
+
+def _helper_call_locked(action, arg1, arg2, arg3, timeout):
     import time
+    if _HELPER_STATE["timed_out"]:
+        # An earlier command ran past its timeout. The helper answers it when it
+        # is done; wait for that answer, throw it away, then carry on.
+        wait_until = time.time() + _HELPER_BUSY_WAIT
+        while time.time() < wait_until and not os.path.exists(MOUNT_RESULT):
+            time.sleep(0.2)
+        if not os.path.exists(MOUNT_RESULT):
+            return 1, "Mount-Helper ist noch mit einem früheren Befehl beschäftigt"
+        _HELPER_STATE["timed_out"] = False
     deadline_fifo = time.time() + 10
     while not os.path.exists(MOUNT_FIFO):
         if time.time() > deadline_fifo:
@@ -1046,6 +1158,7 @@ def _helper_call(action, arg1="", arg2="", arg3="", timeout=20):
                 return int(rc_str), out
             except Exception: pass
         time.sleep(0.1)
+    _HELPER_STATE["timed_out"] = True
     return 1, "Timeout"
 
 def _trim_prepare(mountpoint):
@@ -1142,6 +1255,23 @@ def start_trim_schedule():
     print(f"[TRIM] Scheduled every {days} days for drives that support TRIM", flush=True)
 
 
+def _is_block_device_path(device):
+    """A block device below /dev (by-id symlinks are resolved first)."""
+    import stat as _stat
+    try:
+        real = os.path.realpath(str(device))
+        if not real.startswith("/dev/") or not _helper_arg_ok(device):
+            return False
+        return _stat.S_ISBLK(os.stat(real).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _unmount_target_ok(value):
+    value = str(value or "")
+    return value.startswith("/") and _helper_arg_ok(value) and ".." not in value.split("/")
+
+
 @app.route("/api/drives/mount", methods=["POST"])
 def api_mount():
     body       = request.get_json(force=True)
@@ -1151,6 +1281,10 @@ def api_mount():
 
     if not device or not mountpoint:
         return jsonify({"error": "device and mountpoint required"}), 400
+    if not _is_block_device_path(device):
+        return jsonify({"error": "device must be an existing block device under /dev"}), 400
+    if not _helper_arg_ok(mountpoint) or not re.match(r"^[A-Za-z0-9_.+-]+$", str(fstype or "auto")):
+        return jsonify({"error": "invalid mountpoint or fstype"}), 400
 
     # Resolve to stable by-id path — prevents /dev/sdX reordering across reboots
     dev_name   = os.path.basename(os.path.realpath(device))
@@ -1173,7 +1307,7 @@ def api_mount():
     _helper_call("MKDIR", mountpoint)
     os.makedirs(mountpoint, exist_ok=True)
 
-    rc, out = _helper_call("MOUNT", stable_dev, mountpoint, fstype)
+    rc, out = _helper_call("MOUNT", stable_dev, mountpoint, fstype, timeout=MOUNT_TIMEOUT)
     if rc != 0:
         body, status = mount_error(out)
         return jsonify(body), status
@@ -1198,18 +1332,20 @@ def api_mount():
     if resolved_fs and resolved_fs != "auto":
         update_fstype_memory({os.path.basename(os.path.realpath(stable_dev)): resolved_fs})
 
-    mounts = load_json(MOUNTS_FILE, [])
-    mounts = [m for m in mounts if m.get("mountpoint") != mountpoint]
-    mounts.append({
-        "device":         stable_dev,
-        "dev_path":       device,
-        "mountpoint":     mountpoint,
-        "fstype":         fstype,
-        "resolved_fstype": resolved_fs,
-        # Second key: survives swapping the USB adapter (its serial is in the by-id name)
-        "uuid":           devuuid.uuid_of(stable_dev),
-    })
-    save_json(MOUNTS_FILE, mounts)
+    uuid_of_dev = devuuid.uuid_of(stable_dev)
+    with _store_lock:
+        mounts = load_json(MOUNTS_FILE, [])
+        mounts = [m for m in mounts if m.get("mountpoint") != mountpoint]
+        mounts.append({
+            "device":         stable_dev,
+            "dev_path":       device,
+            "mountpoint":     mountpoint,
+            "fstype":         fstype,
+            "resolved_fstype": resolved_fs,
+            # Second key: survives swapping the USB adapter (its serial is in the by-id name)
+            "uuid":           uuid_of_dev,
+        })
+        save_json(MOUNTS_FILE, mounts)
     reload_samba()
     return jsonify({"ok": True, "mountpoint": mountpoint, "stable_device": stable_dev})
 
@@ -1235,17 +1371,20 @@ def api_unmount():
     device     = body.get("device", "").strip()
     if not mountpoint and not device:
         return jsonify({"error": "mountpoint or device required"}), 400
+    for value in (mountpoint, device):
+        if value and not _unmount_target_ok(value):
+            return jsonify({"error": "mountpoint/device must be an absolute path"}), 400
     target = mountpoint or device
     force  = bool(body.get("force", False))
-
-    mounts = load_json(MOUNTS_FILE, [])
 
     # 1) Tell smbd to close all shares whose path lies under the mountpoint,
     #    so it releases its file handles before we unmount.
     try:
         shares = load_json(SHARES_FILE, [])
+        mp_prefix = mountpoint.rstrip("/")
         affected = [s.get("name") for s in shares
-                    if s.get("path", "").rstrip("/").startswith(mountpoint.rstrip("/"))
+                    if mp_prefix and (s.get("path", "").rstrip("/") == mp_prefix
+                                      or s.get("path", "").startswith(mp_prefix + "/"))
                     and s.get("name")]
         for sname in affected:
             subprocess.run(["smbcontrol", "all", "close-share", sname],
@@ -1257,12 +1396,12 @@ def api_unmount():
 
     def _umount_with_fallback(path):
         """Try plain umount, fall back to lazy umount on force or busy."""
-        rc, out = _helper_call("UMOUNT", path)
+        rc, out = _helper_call("UMOUNT", path, timeout=60)
         if rc == 0:
             return 0, out, False
         is_busy = "busy" in (out or "").lower() or "target is busy" in (out or "").lower()
         if force and is_busy:
-            rc2, out2 = _helper_call("UMOUNT_LAZY", path)
+            rc2, out2 = _helper_call("UMOUNT_LAZY", path, timeout=60)
             return rc2, out2, True
         return rc, out, False
 
@@ -1276,8 +1415,10 @@ def api_unmount():
             "busy": "busy" in (out or "").lower(),
             "holders": who,
         }), 500
-    mounts = [m for m in mounts if m.get("mountpoint") != mountpoint and m.get("device") != device]
-    save_json(MOUNTS_FILE, mounts)
+    with _store_lock:
+        mounts = [m for m in load_json(MOUNTS_FILE, [])
+                  if m.get("mountpoint") != mountpoint and m.get("device") != device]
+        save_json(MOUNTS_FILE, mounts)
     # Regenerate smb.conf — shares on this mount point become unavailable
     reload_samba()
     return jsonify({"ok": True})
@@ -1570,9 +1711,41 @@ def api_get_shares():
         if usage: s["usage"] = usage
     return jsonify(shares)
 
+_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
+
+
+def _clean_comment(value):
+    """smb.conf is line based: a newline in a comment would add parameters."""
+    return _CTRL_RE.sub(" ", str(value or "")).strip()
+
+
+def _name_list(value):
+    """List of user/group names from a request, or None when it is not one."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) and _NAME_RE.match(v) for v in value):
+        return None
+    return value
+
+
+def _share_body_error(body):
+    """400 response when a share body holds anything smb.conf must not see, else None."""
+    for key in ("users", "groups"):
+        if key in body and _name_list(body[key]) is None:
+            return jsonify({"error": f"{key}: ungültige Namen"}), 400
+    if _CTRL_RE.search(str(body.get("path", ""))):
+        return jsonify({"error": "Pfad enthält Steuerzeichen"}), 400
+    return None
+
+
 @app.route("/api/shares", methods=["POST"])
+@_locked
 def api_create_share():
     body = request.get_json(force=True)
+    bad = _share_body_error(body)
+    if bad:
+        return bad
     name = body.get("name", "").strip()
     path = body.get("path", "").strip().rstrip("/")
     if not name or not path:
@@ -1588,7 +1761,7 @@ def api_create_share():
         return jsonify({"error": "Share name already exists"}), 409
     share = {
         "name": name, "path": path,
-        "comment": body.get("comment", ""),
+        "comment": _clean_comment(body.get("comment", "")),
         "writable": body.get("writable", True),
         "public": body.get("public", False),
         "users": body.get("users", []),
@@ -1603,8 +1776,14 @@ def api_create_share():
     return jsonify(share), 201
 
 @app.route("/api/shares/<name>", methods=["PUT"])
+@_locked
 def api_update_share(name):
     body   = request.get_json(force=True)
+    bad = _share_body_error(body)
+    if bad:
+        return bad
+    if "comment" in body:
+        body["comment"] = _clean_comment(body["comment"])
     # Strip trailing slashes from path
     if "path" in body:
         body["path"] = _safe(body["path"].strip().rstrip("/"))
@@ -1629,6 +1808,7 @@ def api_update_share(name):
     return jsonify({"error": "Not found"}), 404
 
 @app.route("/api/shares/<name>", methods=["DELETE"])
+@_locked
 def api_delete_share(name):
     shares = load_json(SHARES_FILE, [])
     shares = [s for s in shares if s["name"] != name]
@@ -1651,6 +1831,7 @@ def api_get_users():
     return jsonify(users)
 
 @app.route("/api/users", methods=["POST"])
+@_locked
 def api_create_user():
     body     = request.get_json(force=True)
     username = re.sub(r"[^a-zA-Z0-9_\-]", "", body.get("username", "").strip())
@@ -1671,7 +1852,10 @@ def api_create_user():
     return jsonify({"username": username}), 201
 
 @app.route("/api/users/<username>", methods=["PUT"])
+@_locked
 def api_update_user(username):
+    if not _NAME_RE.match(username) or not any(u.get("username") == username for u in load_json(USERS_FILE, [])):
+        return jsonify({"error": "Benutzer nicht gefunden"}), 404
     body     = request.get_json(force=True)
     password = body.get("password", "").strip()
     if not password:
@@ -1688,7 +1872,10 @@ def api_update_user(username):
     return jsonify({"ok": True})
 
 @app.route("/api/users/<username>", methods=["DELETE"])
+@_locked
 def api_delete_user(username):
+    if not _NAME_RE.match(username) or not any(u.get("username") == username for u in load_json(USERS_FILE, [])):
+        return jsonify({"error": "Benutzer nicht gefunden"}), 404
     subprocess.run(["smbpasswd", "-x", username], capture_output=True)
     _webdav_passwords_changed(username)
     subprocess.run(["deluser", username], capture_output=True)
@@ -1709,7 +1896,17 @@ def api_delete_user(username):
 def api_get_groups():
     return jsonify(load_json(GROUPS_FILE, []))
 
+def _known_members(value):
+    """Group members must be existing Samba users; None when something else is sent."""
+    names = _name_list(value)
+    if names is None:
+        return None
+    known = {u.get("username") for u in load_json(USERS_FILE, [])}
+    return list(dict.fromkeys(names)) if all(n in known for n in names) else None
+
+
 @app.route("/api/groups", methods=["POST"])
+@_locked
 def api_create_group():
     body = request.get_json(force=True)
     name = re.sub(r"[^a-zA-Z0-9_\-]", "", body.get("name", "").strip())
@@ -1718,9 +1915,12 @@ def api_create_group():
     groups = load_json(GROUPS_FILE, [])
     if any(g["name"] == name for g in groups):
         return jsonify({"error": "Group already exists"}), 409
+    members = _known_members(body.get("members"))
+    if members is None:
+        return jsonify({"error": "members: unbekannte Benutzer"}), 400
     # Create system group
     subprocess.run(["addgroup", name], capture_output=True)
-    group = {"name": name, "members": body.get("members", [])}
+    group = {"name": name, "members": members}
     # Add members to system group
     for m in group["members"]:
         subprocess.run(["addgroup", m, name], capture_output=True)
@@ -1729,13 +1929,19 @@ def api_create_group():
     return jsonify(group), 201
 
 @app.route("/api/groups/<name>", methods=["PUT"])
+@_locked
 def api_update_group(name):
+    if not _NAME_RE.match(name):
+        return jsonify({"error": "Not found"}), 404
     body   = request.get_json(force=True)
     groups = load_json(GROUPS_FILE, [])
     for g in groups:
         if g["name"] == name:
+            members = _known_members(body.get("members"))
+            if members is None:
+                return jsonify({"error": "members: unbekannte Benutzer"}), 400
             old_members = set(g.get("members", []))
-            new_members = set(body.get("members", []))
+            new_members = set(members)
             # Remove members no longer in group
             for m in old_members - new_members:
                 subprocess.run(["delgroup", m, name], capture_output=True)
@@ -1748,8 +1954,11 @@ def api_update_group(name):
     return jsonify({"error": "Not found"}), 404
 
 @app.route("/api/groups/<name>", methods=["DELETE"])
+@_locked
 def api_delete_group(name):
     groups = load_json(GROUPS_FILE, [])
+    if not _NAME_RE.match(name) or not any(g.get("name") == name for g in groups):
+        return jsonify({"error": "Not found"}), 404
     groups = [g for g in groups if g["name"] != name]
     save_json(GROUPS_FILE, groups)
     subprocess.run(["delgroup", name], capture_output=True)
@@ -2866,14 +3075,32 @@ def api_files():
                      "breadcrumb": _breadcrumb(path), "entries": entries})
 
 
+def _safe_link_aware(path):
+    """Like _safe(), but a symlink as the last path part stays the link: the
+    parent folder is confined and resolved, the leaf is not. Delete and rename
+    must act on the link, not on whatever it points to."""
+    path = str(path or "").strip()
+    if "\x00" in path:
+        raise safepath.PathError("NUL in path")
+    leaf = os.path.basename(path.rstrip("/"))
+    if leaf and leaf not in (".", "..") and os.path.islink(os.path.abspath(path)):
+        parent = _safe(os.path.dirname(os.path.abspath(path.rstrip("/"))))
+        candidate = os.path.join(parent, leaf)
+        if os.path.islink(candidate):
+            return candidate
+    return _safe(path)
+
+
 @app.route("/api/files/delete", methods=["POST"])
 def api_files_delete():
     body = request.get_json(force=True)
-    path = _safe(body.get("path", "").strip())
+    path = _safe_link_aware(body.get("path", "").strip())
     if path in _protected_paths():
         return jsonify({"error": "Dieser Pfad kann nicht gelöscht werden"}), 400
     try:
-        if os.path.isdir(path):
+        if os.path.islink(path):
+            os.unlink(path)                  # the link itself, never its target
+        elif os.path.isdir(path):
             shutil.rmtree(path)
         else:
             os.remove(path)
@@ -2888,12 +3115,15 @@ def api_files_rename():
     new_name = body.get("new_name", "").strip()
     if not path or not new_name:
         return jsonify({"error": "path and new_name required"}), 400
-    path = _safe(path)
+    path = _safe_link_aware(path)
     if path in _protected_paths():
         return jsonify({"error": "Dieser Pfad kann nicht umbenannt werden"}), 400
     if new_name in (".", "..") or "/" in new_name or "\\" in new_name or "\x00" in new_name:
         return jsonify({"error": "Ungültiger Name"}), 400
-    new_path = _safe(os.path.join(os.path.dirname(path), new_name))
+    # the parent is already resolved and confined; the new leaf is a plain name
+    new_path = os.path.join(_safe(os.path.dirname(path)), new_name)
+    if new_path != path and os.path.lexists(new_path):
+        return jsonify({"error": f"„{new_name}“ existiert bereits"}), 409
     try:
         os.rename(path, new_path)
         return jsonify({"ok": True, "new_path": new_path})
@@ -2933,7 +3163,7 @@ def api_files_copy():
         return refused
     try:
         if os.path.isdir(src):
-            shutil.copytree(src, dst)
+            shutil.copytree(src, dst, symlinks=True)
         else:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             # O_EXCL: a file that appeared since the check is not overwritten
@@ -2951,7 +3181,7 @@ def api_files_move():
     dst = body.get("dst", "").strip()
     if not src or not dst:
         return jsonify({"error": "src and dst required"}), 400
-    src, dst = _safe(src), _safe(dst)
+    src, dst = _safe_link_aware(src), _safe(dst)
     if src in _protected_paths():
         return jsonify({"error": "Dieser Pfad kann nicht verschoben werden"}), 400
     dst = _file_action_dest(src, dst)
@@ -3137,19 +3367,46 @@ def api_files_zip():
     return resp
 
 
+# Types a browser may show inline without running anything of the file's own.
+# SVG, HTML, XML & co. can carry script and would run in the admin origin.
+_INLINE_SAFE_EXACT = {"application/pdf", "text/plain"}
+_INLINE_SAFE_PREFIX = ("audio/", "video/")
+_INLINE_IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp",
+                  "image/x-icon", "image/vnd.microsoft.icon", "image/avif", "image/heic"}
+
+
+def _view_mime(path):
+    """(mimetype, inline) for the preview. Anything not known to be harmless
+    is sent as a download."""
+    import mimetypes
+    mime, _ = mimetypes.guess_type(path)
+    mime = mime or "application/octet-stream"
+    if mime in _INLINE_SAFE_EXACT or mime in _INLINE_IMAGES or mime.startswith(_INLINE_SAFE_PREFIX):
+        return mime, True
+    if mime.startswith("text/") or mime in ("application/json", "application/javascript"):
+        return "text/plain", True            # shown as text, never rendered
+    return "application/octet-stream", False
+
+
 @app.route("/api/files/view")
 def api_files_view():
     """Serve a file inline (for browser-native preview of PDFs, images,
-    videos, audio, text). Falls back to download for unknown MIME types."""
+    videos, audio, text). Everything else, SVG and HTML included, is a download."""
     from flask import send_file
-    import mimetypes
     path = _safe(request.args.get("path", "").strip())
     if not os.path.isfile(path):
         return jsonify({"error": "Datei nicht gefunden"}), 404
-    mime, _ = mimetypes.guess_type(path)
+    mime, inline = _view_mime(path)
     # send_file in modern Flask supports Range requests via conditional=True
     # which is the default — videos/audio can seek without full download
-    return send_file(path, mimetype=mime, as_attachment=False, conditional=True)
+    resp = send_file(path, mimetype=mime, as_attachment=not inline, conditional=True)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    if mime != "application/pdf":            # Chrome's PDF viewer does not start inside a CSP sandbox
+        resp.headers["Content-Security-Policy"] = "sandbox"
+    return resp
+
+EDIT_MAX_BYTES = 2 * 1024 * 1024        # the text editor loads the whole file into the page
+
 
 @app.route("/api/files/content")
 def api_files_content():
@@ -3157,20 +3414,72 @@ def api_files_content():
     if not os.path.isfile(path):
         return jsonify({"error": "Datei nicht gefunden"}), 404
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-        return jsonify({"ok": True, "content": content})
+        size = os.path.getsize(path)
+        if size > EDIT_MAX_BYTES:
+            return jsonify({"error": f"Datei zu groß für den Editor ({size // 1024} KB, höchstens "
+                                     f"{EDIT_MAX_BYTES // 1024} KB). Bitte herunterladen.",
+                            "code": "too_large", "size": size}), 413
+        with open(path, "rb") as f:
+            raw = f.read(EDIT_MAX_BYTES + 1)
+        try:
+            return jsonify({"ok": True, "content": raw.decode("utf-8"), "readonly": False})
+        except UnicodeDecodeError:
+            # Not UTF-8 (cp1252 text with umlauts, say): show it, but saving would
+            # replace every unreadable byte for good, so the editor stays read-only.
+            return jsonify({"ok": True, "content": raw.decode("utf-8", errors="replace"),
+                            "readonly": True, "code": "not_utf8"})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+def _write_text_atomic(path, content):
+    """Write via a temp file in the same folder and os.replace; mode and owner
+    of an existing file are kept."""
+    st = None
+    try:
+        st = os.stat(path)
+    except OSError:
+        pass
+    tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IMODE(st.st_mode) if st else 0o644),
+                  "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        if st is not None:
+            try:
+                os.chmod(tmp, stat.S_IMODE(st.st_mode))
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass                      # FAT/exFAT/NTFS know neither
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 
 @app.route("/api/files/write", methods=["POST"])
 def api_files_write():
     body = request.get_json(force=True)
     path = _safe(body.get("path", "").strip())
     content = body.get("content", "")
+    if not isinstance(content, str):
+        return jsonify({"error": "content muss Text sein"}), 400
+    if len(content.encode("utf-8")) > EDIT_MAX_BYTES:
+        return jsonify({"error": "Inhalt zu groß für den Editor", "code": "too_large"}), 413
+    if os.path.isdir(path):
+        return jsonify({"error": "Ziel ist ein Ordner"}), 400
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        if os.path.isfile(path) and os.path.getsize(path) <= EDIT_MAX_BYTES:
+            with open(path, "rb") as f:
+                try:
+                    f.read().decode("utf-8")
+                except UnicodeDecodeError:
+                    return jsonify({"error": "Die Datei ist nicht UTF-8-kodiert; Speichern würde Zeichen zerstören.",
+                                    "code": "not_utf8"}), 409
+        _write_text_atomic(path, content)
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -3178,6 +3487,38 @@ def api_files_write():
 # ─────────────────────────── backup API ─────────────────────────
 
 BACKUPS_FILE = f"{DATA_DIR}/backups.json"
+BACKUP_RSYNC_TIMEOUT = 24 * 3600       # a first copy of a large drive takes hours
+
+
+def _mounted_points():
+    points = set()
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    points.add(parts[1].replace("\\040", " "))
+    except OSError:
+        pass
+    return points
+
+
+def _unmounted_mountpoint_for(path):
+    """The saved mount point (mounts.json) that `path` lies under while that drive is
+    NOT mounted, else None. Writing there would fill the system disk instead of the drive.
+    Paths on the system disk (/share, /backup ...) are no mount point and stay allowed."""
+    real_path = safepath.real(path)
+    mounted = {safepath.real(m) for m in _mounted_points()}
+    for m in load_json(MOUNTS_FILE, []):
+        mp = m.get("mountpoint")
+        if not mp:
+            continue
+        real_mp = safepath.real(mp)
+        if safepath.is_within(real_mp, real_path) and real_mp not in mounted:
+            return mp
+    return None
+
+
 _backup_status = {}  # runtime status: {job_id: {running, progress, last_run, last_error}}
 
 @app.route("/api/backups", methods=["GET"])
@@ -3191,21 +3532,43 @@ def api_get_backups():
         j["last_error"] = st.get("last_error", j.get("last_error", ""))
     return jsonify(jobs)
 
+def _backup_job_name(value):
+    """Job names become part of a folder name: letters, digits, _ . - only,
+    never empty, never starting with a dot (no ".." and no hidden folder)."""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(value or "").strip()).lstrip(".")
+    return name
+
+
+def _backup_keep(value):
+    """Number of backups to keep: an int >= 1, else None. Never 0 - that would delete them all."""
+    if isinstance(value, bool):
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
+
 @app.route("/api/backups", methods=["POST"])
+@_locked
 def api_create_backup():
     body = request.get_json(force=True)
-    name = body.get("name", "").strip()
+    name = _backup_job_name(body.get("name", ""))
     src = body.get("src", "").strip()
     dst = body.get("dst", "").strip()
     if not name or not src or not dst:
         return jsonify({"error": "name, src and dst required"}), 400
+    keep = _backup_keep(body.get("keep", 3))
+    if keep is None:
+        return jsonify({"error": "keep muss eine ganze Zahl ab 1 sein"}), 400
     src, dst = _safe(src), _safe(dst)
     import uuid
     job = {
         "id": str(uuid.uuid4())[:8],
         "name": name, "src": src, "dst": dst,
         "schedule": body.get("schedule", "manual"),
-        "keep": body.get("keep", 3),
+        "keep": keep,
         "last_run": "", "last_error": "",
     }
     jobs = load_json(BACKUPS_FILE, [])
@@ -3214,6 +3577,7 @@ def api_create_backup():
     return jsonify(job), 201
 
 @app.route("/api/backups/<job_id>", methods=["PUT"])
+@_locked
 def api_update_backup(job_id):
     body = request.get_json(force=True)
     jobs = load_json(BACKUPS_FILE, [])
@@ -3221,6 +3585,14 @@ def api_update_backup(job_id):
         if j["id"] == job_id:
             for k in ("src", "dst"):
                 if k in body: body[k] = _safe(str(body[k]).strip())
+            if "name" in body:
+                body["name"] = _backup_job_name(body["name"])
+                if not body["name"]:
+                    return jsonify({"error": "name required"}), 400
+            if "keep" in body:
+                body["keep"] = _backup_keep(body["keep"])
+                if body["keep"] is None:
+                    return jsonify({"error": "keep muss eine ganze Zahl ab 1 sein"}), 400
             for k in ("name", "src", "dst", "schedule", "keep"):
                 if k in body: j[k] = body[k]
             save_json(BACKUPS_FILE, jobs)
@@ -3228,6 +3600,7 @@ def api_update_backup(job_id):
     return jsonify({"error": "Not found"}), 404
 
 @app.route("/api/backups/<job_id>", methods=["DELETE"])
+@_locked
 def api_delete_backup(job_id):
     jobs = load_json(BACKUPS_FILE, [])
     jobs = [j for j in jobs if j["id"] != job_id]
@@ -3253,15 +3626,24 @@ def api_run_backup(job_id):
             # and this starts rsync as root.
             src = _safe(j["src"].rstrip("/"))
             dst_base = _safe(j["dst"].rstrip("/"))
+            job_name = _backup_job_name(j.get("name"))
+            if not job_name:
+                raise Exception("Ungültiger Jobname")
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            dst_dir = os.path.join(dst_base, f"{j['name']}_{ts}")
+            dst_dir = os.path.join(dst_base, f"{job_name}_{ts}")
+            if not safepath.is_within(safepath.real(dst_base), safepath.real(dst_dir)) \
+                    or os.path.dirname(os.path.abspath(dst_dir)) != os.path.abspath(dst_base):
+                raise Exception("Ziel liegt außerhalb des Zielordners")
+            gone = _unmounted_mountpoint_for(dst_base)
+            if gone:
+                raise Exception(f"Ziel-Laufwerk nicht eingehängt ({gone}) - Backup abgebrochen")
 
             _backup_status[jid]["progress"] = f"Kopiere {src} → {dst_dir}"
             # Use rsync for better performance and progress. Deleted files
             # waiting in a share's recycle bin are not worth a backup.
             proc = subprocess.run(
                 ["rsync", "-a", "--info=progress2", f"--exclude={RECYCLE_DIR}/", src + "/", dst_dir + "/"],
-                capture_output=True, text=True, timeout=3600,
+                capture_output=True, text=True, timeout=BACKUP_RSYNC_TIMEOUT,
                 preexec_fn=remote_backup._background_priority)   # like the external backups: HA first
             if proc.returncode != 0:
                 # Fallback to shutil if rsync not available
@@ -3271,9 +3653,9 @@ def api_run_backup(job_id):
                     raise Exception(proc.stderr or f"rsync failed (rc={proc.returncode})")
 
             # Cleanup old backups (keep N newest)
-            keep = j.get("keep", 3)
-            prefix = j["name"] + "_"
-            parent = j["dst"].rstrip("/")
+            keep = _backup_keep(j.get("keep", 3)) or 3      # never 0/None: that would delete every backup
+            prefix = job_name + "_"
+            parent = dst_base
             if os.path.isdir(parent):
                 existing = sorted([d for d in os.listdir(parent) if d.startswith(prefix) and os.path.isdir(os.path.join(parent, d))], reverse=True)
                 for old in existing[keep:]:

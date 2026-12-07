@@ -29,6 +29,7 @@ from wsgidav.dc.base_dc import BaseDomainController
 from wsgidav.fs_dav_provider import FileResource, FilesystemProvider, FolderResource
 from wsgidav.wsgidav_app import WsgiDAVApp
 
+import mountcheck
 from ratelimit import AUTHFAIL_IP, AUTHFAIL_USER, LIMITER, LOCK_BASE, LOCK_CAP
 from services import offers
 
@@ -153,14 +154,20 @@ def mounted_points():
     return points
 
 
-def share_available(path: str, mounts=None) -> bool:
+def share_available(path: str, mounts=None, known=None) -> bool:
     """Like generate_smb_conf.share_available, without creating anything: below /media and /mnt
-    a share only counts when a drive is really mounted there, never the empty mount point."""
+    a share only counts when a drive is really mounted there, never the empty mount point.
+    /media is itself a mount inside the add-on, so a drive below it is only known to be missing
+    from mounts.json (known; read from the data folder when not given)."""
     if not path or not os.path.isdir(path):
+        return False
+    mounts = mounted_points() if mounts is None else mounts
+    if known is None:
+        known = mountcheck.known_mountpoints(os.environ.get("SIMPLE_NAS_DATA", "/data"))
+    if mountcheck.under_missing_mount(path, known, mounts):
         return False
     if not (path.startswith("/media/") or path.startswith("/mnt/")):
         return True
-    mounts = mounted_points() if mounts is None else mounts
     check = os.path.realpath(path)
     while check not in ("/", ""):
         if check in mounts:

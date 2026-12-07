@@ -1017,7 +1017,7 @@
       <span style="font-size:15px;font-weight:700;color:var(--text-bright);font-family:monospace;" id="fileedit-title">Bearbeiten</span>
       <div style="display:flex;gap:8px;">
         <button class="btn btn-ghost" onclick="closeModal('modal-fileedit')" data-i18n="modal_cancel">Abbrechen</button>
-        <button class="btn btn-primary" onclick="saveFileEdit()" data-i18n="modal_save">Speichern</button>
+        <button class="btn btn-primary" id="fileedit-save" onclick="saveFileEdit()" data-i18n="modal_save">Speichern</button>
       </div>
     </div>
     <input type="hidden" id="fileedit-path">
@@ -1360,7 +1360,7 @@ const T={
     edit_title:'Bearbeiten: {n}',loading:'Lade...',
     rename_prompt:'Umbenennen:',renamed:'Umbenannt',
     confirm_del_file:'"{n}" wirklich löschen?',
-    saved:'Gespeichert',copied:'Kopiert',moved:'Verschoben',
+    saved:'Gespeichert',edit_readonly_not_utf8:'Nicht UTF-8-kodiert – nur lesbar. Speichern ist gesperrt, damit Umlaute und Sonderzeichen nicht zerstört werden.',copied:'Kopiert',moved:'Verschoben',
     err_dst:'Ziel angeben',upload_ok:'Hochgeladen: {n}',upload_failed:'Upload fehlgeschlagen',upload_http:'Upload fehlgeschlagen (HTTP {s})',new_folder_in:'Neuer Ordner in {p}:',
     settings_autobackup_title:'Automatisches Backup der Einstellungen',
     settings_autobackup_sub:'Wird bei jeder Änderung nach /config/.simplenas/auto gespeichert – reinstall-sicher',
@@ -1540,7 +1540,7 @@ const T={
     edit_title:'Edit: {n}',loading:'Loading...',
     rename_prompt:'Rename:',renamed:'Renamed',
     confirm_del_file:'Really delete "{n}"?',
-    saved:'Saved',copied:'Copied',moved:'Moved',
+    saved:'Saved',edit_readonly_not_utf8:'Not UTF-8 encoded – read-only. Saving is disabled so umlauts and special characters are not destroyed.',copied:'Copied',moved:'Moved',
     err_dst:'Enter destination',upload_ok:'Uploaded: {n}',upload_failed:'Upload failed',upload_http:'Upload failed (HTTP {s})',new_folder_in:'New folder in {p}:',
     settings_autobackup_title:'Automatic Settings Backup',
     settings_autobackup_sub:'Saved on every change to /config/.simplenas/auto – reinstall-safe',
@@ -1645,7 +1645,9 @@ async function api(method,path,body){
   return d;
 }
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function escJs(s){return String(s==null?'':s).split('\\').join('\\\\').split("'").join("\\'").split('<').join('\\x3c');}
+// For a JS string inside a double-quoted HTML attribute (onclick="f('…')"): every character that is special
+// in JS or HTML (\ ' " & < > ` and control/line characters) becomes a \x/\u escape, so the result holds none.
+function escJs(s){return String(s==null?'':s).replace(/[\\'"&<>`\u0000-\u001f\u007f\u2028\u2029]/g,c=>{const h=c.charCodeAt(0).toString(16);return c.charCodeAt(0)<256?'\\x'+h.padStart(2,'0'):'\\u'+h.padStart(4,'0');});}
 function closeModal(id){document.getElementById(id).classList.remove('open');}
 function openModal(id){document.getElementById(id).classList.add('open');}
 function updateToggle(id,cb){document.getElementById(id).classList.toggle('on',cb.checked);}
@@ -1724,7 +1726,7 @@ async function loadOverviewSmart(forceRefresh){
     // Only show card if at least one disk returned SMART data
     const usable = results.filter(r => r.smart && (r.smart.passed!==undefined || r.smart.attributes?.length));
     if(!usable.length){
-      body.innerHTML='<div style="color:var(--text-dim);font-size:12px;padding:4px">'+(results.map(r=>r.smart&&r.smart.error).filter(Boolean)[0]||t('smart_n_a'))+'</div>';
+      body.innerHTML='<div style="color:var(--text-dim);font-size:12px;padding:4px">'+(results.map(r=>r.smart&&esc(r.smart.error)).filter(Boolean)[0]||t('smart_n_a'))+'</div>';
       _overviewSmartCache = {ts:Date.now(), html:''};
       return;
     }
@@ -1752,7 +1754,7 @@ async function loadOverviewSmart(forceRefresh){
     card.style.display='';
     _overviewSmartCache = {ts:Date.now(), html};
   }catch(e){
-    body.innerHTML='<div style="color:var(--text-dim);font-size:12px;padding:4px">'+e.message+'</div>';
+    body.innerHTML='<div style="color:var(--text-dim);font-size:12px;padding:4px">'+esc(e.message)+'</div>';
   }
 }
 
@@ -1785,7 +1787,7 @@ async function loadDrives(){
     const visible = drives.filter(d => d.type!=='part' || _expandedDisks.has(d.parent));
     list.innerHTML = visible.map(d => driveCard(d, partCount[d.name]||0)).join('');
   }
-  catch(e){list.innerHTML='<div class="empty"><p style="color:var(--danger)">'+e.message+'</p></div>';}
+  catch(e){list.innerHTML='<div class="empty"><p style="color:var(--danger)">'+esc(e.message)+'</p></div>';}
 }
 async function startTrim(mp){
   try{await api('POST','/drives/trim',{mountpoint:mp});}
@@ -1807,35 +1809,35 @@ async function startTrim(mp){
 function driveCard(d, partChildCount){
   const mounted=!!d.mountpoint, isDisk=d.type==='disk';
   partChildCount = partChildCount || 0;
-  const label=d.label?'<span class="tag accent">'+d.label+'</span>':'';
-  const fs=d.fstype?'<span class="tag">'+d.fstype+'</span>':'';
+  const label=d.label?'<span class="tag accent">'+esc(d.label)+'</span>':'';
+  const fs=d.fstype?'<span class="tag">'+esc(d.fstype)+'</span>':'';
   const rm=d.removable?'<span class="tag warn">'+t('removable')+'</span>':'';
   const sys=d.system_device?'<span class="tag" style="background:var(--danger);color:#fff">'+t('tag_system')+'</span>':'';
-  const byId=d.by_id?'<div style="font-family:monospace;font-size:10px;color:var(--text-dim);margin-top:2px;word-break:break-all">'+d.by_id+'</div>':'';
+  const byId=d.by_id?'<div style="font-family:monospace;font-size:10px;color:var(--text-dim);margin-top:2px;word-break:break-all">'+esc(d.by_id)+'</div>':'';
   // Mount status: disks themselves are never mounted (only their partitions are),
   // so suppress the misleading "not mounted" text on disk rows.
   const mi = isDisk
     ? (partChildCount>0 ? '<span style="color:var(--text-dim);font-size:11px">'+partChildCount+' Partition'+(partChildCount===1?'':'en')+'</span>' : '')
     : (mounted
-        ? '<span style="font-family:monospace;font-size:11px;color:var(--accent)">'+d.mountpoint+'</span>'
+        ? '<span style="font-family:monospace;font-size:11px;color:var(--accent)">'+esc(d.mountpoint)+'</span>'
         : '<span style="color:var(--text-dim);font-size:11px">'+t('not_mounted')+'</span>');
   // Pass by_id (or fallback to path) and system_device flag to mount modal.
   // JSON.stringify() embeds literal double-quotes which would break onclick="…"
   // — escape them as &quot; for HTML attribute use.
   const mountArg=(d.by_id||d.path);
-  const mountArgAttr=JSON.stringify(mountArg).replace(/"/g,'&quot;');
+  const mountArgAttr="'"+escJs(mountArg)+"'";
   const parentDisk = isDisk ? d.name : (d.name||'').replace(/p?\d+$/, '');
   const diskBtn = (d.system_device || !parentDisk) ? '' :
-    '<button class="btn btn-ghost btn-sm btn-icon" title="Disk Manager" onclick="openDiskManager(\''+parentDisk+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>';
+    '<button class="btn btn-ghost btn-sm btn-icon" title="Disk Manager" onclick="openDiskManager(\''+escJs(parentDisk)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>';
   // SMART button: shown for every drive, queries parent disk
   const smartBtn = !parentDisk ? '' :
-    '<button class="btn btn-ghost btn-sm btn-icon" title="'+t('btn_smart_title')+'" onclick="openSmartModal(\''+(isDisk?d.name:parentDisk)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></button>';
+    '<button class="btn btn-ghost btn-sm btn-icon" title="'+t('btn_smart_title')+'" onclick="openSmartModal(\''+escJs(isDisk?d.name:parentDisk)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></button>';
   const trimBtn = d.system_device ? '' :
-    '<button class="btn btn-ghost btn-sm" title="'+t('btn_trim_title')+'" onclick="startTrim(\''+d.mountpoint+'\')">'+t('btn_trim')+'</button>';
+    '<button class="btn btn-ghost btn-sm" title="'+t('btn_trim_title')+'" onclick="startTrim(\''+escJs(d.mountpoint)+'\')">'+t('btn_trim')+'</button>';
   const btn=isDisk?(smartBtn+diskBtn):(mounted
-    ?'<button class="btn btn-ghost btn-sm" onclick="openUnmountModal(\''+d.path+'\',\''+d.mountpoint+'\','+!!d.system_device+')">'+t('btn_unmount')+'</button>'+trimBtn+smartBtn+diskBtn
-    :'<button class="btn btn-primary btn-sm" onclick="openMountModal('+mountArgAttr+',\''+(d.fstype||'')+'\','+!!d.system_device+')">'+t('btn_mount')+'</button>'+smartBtn+diskBtn);
-  const model=d.model?'<span>'+d.model.trim()+'</span>':'';
+    ?'<button class="btn btn-ghost btn-sm" onclick="openUnmountModal(\''+escJs(d.path)+'\',\''+escJs(d.mountpoint)+'\','+!!d.system_device+')">'+t('btn_unmount')+'</button>'+trimBtn+smartBtn+diskBtn
+    :'<button class="btn btn-primary btn-sm" onclick="openMountModal('+mountArgAttr+',\''+escJs(d.fstype||'')+'\','+!!d.system_device+')">'+t('btn_mount')+'</button>'+smartBtn+diskBtn);
+  const model=d.model?'<span>'+esc(d.model.trim())+'</span>':'';
   // Disk icon: clickable toggle when this disk has partition children
   const expanded = isDisk && _expandedDisks.has(d.name);
   const canToggle = isDisk && partChildCount > 0;
@@ -1843,7 +1845,7 @@ function driveCard(d, partChildCount){
   const iconTitle = canToggle
     ? (expanded ? partChildCount+' Partition(en) ausblenden' : partChildCount+' Partition(en) einblenden')
     : '';
-  const iconClick = canToggle ? ' onclick="toggleDiskPartitions(\''+d.name+'\')"' : '';
+  const iconClick = canToggle ? ' onclick="toggleDiskPartitions(\''+escJs(d.name)+'\')"' : '';
   const caret = canToggle
     ? '<span class="drive-icon-caret">'+(expanded?'▾':'▸')+'</span>'
     : '';
@@ -1852,7 +1854,7 @@ function driveCard(d, partChildCount){
     +'</svg>';
   const iconWrap = '<div class="drive-icon-wrap">'+iconSvg+caret+'</div>';
   const itemClass = 'drive-item'+(d.type==='part'?' is-part':'');
-  return '<div class="'+itemClass+'">'+iconWrap+'<div class="drive-info"><div class="drive-name">'+d.path+(d.size?' <span style="font-size:12px;color:var(--text-dim);font-weight:400">'+d.size+'</span>':'')+'</div><div class="drive-meta">'+model+label+fs+rm+sys+'</div>'+byId+'<div style="margin-top:4px">'+mi+'</div></div><div class="drive-actions">'+btn+'</div></div>';
+  return '<div class="'+itemClass+'">'+iconWrap+'<div class="drive-info"><div class="drive-name">'+esc(d.path)+(d.size?' <span style="font-size:12px;color:var(--text-dim);font-weight:400">'+esc(d.size)+'</span>':'')+'</div><div class="drive-meta">'+model+label+fs+rm+sys+'</div>'+byId+'<div style="margin-top:4px">'+mi+'</div></div><div class="drive-actions">'+btn+'</div></div>';
 }
 
 let _mountDevice='',_mountFstype='',_unmountDevice='',_unmountMp='';
@@ -1892,7 +1894,7 @@ function updateMountPreview(){
 async function doMount(){
   const name=document.getElementById('mount-name').value.trim();
   const fstype=document.getElementById('mount-fstype').value;
-  try{const r=await api('POST','/drives/mount',{device:_mountDevice,mountpoint:name,fstype});toast(t('mounted_ok',{m:r.mountpoint}));closeModal('modal-mount');loadDrives();}catch(e){toast(e.data&&e.data.code==='fs_unsupported'?t('mount_fs_unsupported',{fs:e.data.fstype}):e.message,true);}
+  try{const r=await api('POST','/drives/mount',{device:_mountDevice,mountpoint:name,fstype});toast(tRaw('mounted_ok',{m:r.mountpoint}));closeModal('modal-mount');loadDrives();}catch(e){toast(e.data&&e.data.code==='fs_unsupported'?t('mount_fs_unsupported',{fs:e.data.fstype}):e.message,true);}
 }
 
 function openUnmountModal(dev,mp,isSystem){
@@ -1952,7 +1954,7 @@ async function openSmartModal(diskName){
     const s=await api('GET','/drives/'+encodeURIComponent(diskName)+'/smart');
     renderSmart(s);
   }catch(e){
-    document.getElementById('smart-body').innerHTML='<div class="empty"><p style="color:var(--danger)">'+e.message+'</p></div>';
+    document.getElementById('smart-body').innerHTML='<div class="empty"><p style="color:var(--danger)">'+esc(e.message)+'</p></div>';
   }
 }
 function renderSmart(s){
@@ -1969,9 +1971,9 @@ function renderSmart(s){
   let html = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;font-size:13px;margin-bottom:14px">';
   const row=(k,v)=>'<div style="color:var(--text-dim)">'+k+'</div><div style="font-family:monospace">'+v+'</div>';
   html += row(t('smart_status'), healthBadge);
-  html += row(t('smart_model'), s.model||'—');
-  html += row(t('smart_serial'), s.serial||'—');
-  html += row(t('smart_firmware'), s.firmware||'—');
+  html += row(t('smart_model'), esc(s.model||'—'));
+  html += row(t('smart_serial'), esc(s.serial||'—'));
+  html += row(t('smart_firmware'), esc(s.firmware||'—'));
   html += row(t('smart_capacity'), _smartFmtBytes(s.capacity_bytes));
   html += row(t('smart_type'), s.rotation_rate===0?'SSD':(s.rotation_rate?(s.rotation_rate+' RPM'):'—'));
   html += row(t('smart_temp'), _smartFmt(s.temperature_c,' °C'));
@@ -2054,15 +2056,15 @@ function renderDiskManager(d){
            +'<div class="drive-meta"><span class="tag">'+p.start_mib.toFixed(0)+' → '+p.end_mib.toFixed(0)+' MiB</span></div></div>'
            +'<div class="drive-actions"><button class="btn btn-primary btn-sm" onclick=\'openPartAddModal('+JSON.stringify(p).replace(/\'/g,"&#39;")+')\'>+ Create</button></div></div>';
     } else {
-      const tags='<span class="tag accent">'+(p.fstype||'unknown')+'</span>'
-              +(p.label?'<span class="tag">'+p.label+'</span>':'')
+      const tags='<span class="tag accent">'+esc(p.fstype||'unknown')+'</span>'
+              +(p.label?'<span class="tag">'+esc(p.label)+'</span>':'')
               +(p.mounted?'<span class="tag warn">mounted</span>':'');
       html+='<div class="drive-item">'
            +'<div class="drive-info"><div class="drive-name">'+_diskMgrName+(p.num||'?')+' <span style="font-size:12px;color:var(--text-dim);font-weight:400">'+fmtMiB(p.size_mib)+'</span></div>'
            +'<div class="drive-meta">'+tags+'</div></div>'
            +'<div class="drive-actions">'
            +(p.mounted?'<span style="font-size:11px;color:var(--text-dim);margin-right:8px">unmount first</span>':
-              '<button class="btn btn-ghost btn-sm" onclick="openFormatModal('+p.num+',\''+(p.fstype||'')+'\')">Format</button>'
+              '<button class="btn btn-ghost btn-sm" onclick="openFormatModal('+p.num+',\''+escJs(p.fstype||'')+'\')">Format</button>'
               +'<button class="btn btn-danger btn-sm" onclick="doPartDelete('+p.num+')">Delete</button>')
            +'</div></div>';
     }
@@ -2243,16 +2245,16 @@ function renderSharesGrid(shares,c){
   if(!shares.length){c.innerHTML='<div class="empty" style="grid-column:1/-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/></svg><p>'+t('no_shares')+'</p></div>';return;}
   c.innerHTML=shares.map((s,idx)=>{
     const u=s.usage;const bar=u?'<div class="progress-wrap" style="margin-top:8px"><div class="progress-label"><span>'+fmt(u.used)+'</span><span>'+fmt(u.total)+'</span></div><div class="progress-bar-bg"><div class="progress-bar-fill'+(u.percent>85?' danger':u.percent>65?' warn':'')+'" style="width:'+u.percent+'%"></div></div></div>':'';
-    const userTags=(s.users||[]).map(u=>'<span class="tag">👤 '+u+'</span>').join('');
-    const groupTags=(s.groups||[]).map(g=>'<span class="tag">👥 '+g+'</span>').join('');
+    const userTags=(s.users||[]).map(u=>'<span class="tag">👤 '+esc(u)+'</span>').join('');
+    const groupTags=(s.groups||[]).map(g=>'<span class="tag">👥 '+esc(g)+'</span>').join('');
     const sv=shareServices(s);const svcTags=[['smb','SMB'],['webdav','WebDAV'],['ftp','FTP']].filter(([k])=>sv[k]).map(([,l])=>'<span class="tag">'+l+'</span>').join('');
-    return '<div class="card"><div class="card-header"><div><div class="card-title">'+s.name+'</div><div class="card-sub">'+s.path+'</div></div><div class="card-actions"><button class="btn btn-ghost btn-sm btn-icon" title="'+t('title_edit')+'" onclick="openShareModal(_sharesCache['+idx+'])"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button><button class="btn btn-danger btn-sm btn-icon" title="'+t('title_delete')+'" onclick="deleteShare(\''+s.name+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button></div></div><div style="display:flex;gap:4px;flex-wrap:wrap">'+(s.public?'<span class="tag warn">'+t('tag_public')+'</span>':'<span class="tag">'+t('tag_private')+'</span>')+(s.writable?'<span class="tag accent">R/W</span>':'<span class="tag">R/O</span>')+(s.timemachine&&s.writable?'<span class="tag accent">'+t('tag_timemachine')+(s.timemachine_max_gb?' · '+s.timemachine_max_gb+' GB':'')+'</span>':'')+svcTags+userTags+groupTags+'</div>'+(s.comment?'<div style="font-size:12px;color:var(--text-dim);margin-top:6px">'+s.comment+'</div>':'')+bar+'</div>';
+    return '<div class="card"><div class="card-header"><div><div class="card-title">'+esc(s.name)+'</div><div class="card-sub">'+esc(s.path)+'</div></div><div class="card-actions"><button class="btn btn-ghost btn-sm btn-icon" title="'+t('title_edit')+'" onclick="openShareModal(_sharesCache['+idx+'])"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button><button class="btn btn-danger btn-sm btn-icon" title="'+t('title_delete')+'" onclick="deleteShare(\''+escJs(s.name)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button></div></div><div style="display:flex;gap:4px;flex-wrap:wrap">'+(s.public?'<span class="tag warn">'+t('tag_public')+'</span>':'<span class="tag">'+t('tag_private')+'</span>')+(s.writable?'<span class="tag accent">R/W</span>':'<span class="tag">R/O</span>')+(s.timemachine&&s.writable?'<span class="tag accent">'+t('tag_timemachine')+(s.timemachine_max_gb?' · '+esc(s.timemachine_max_gb)+' GB':'')+'</span>':'')+svcTags+userTags+groupTags+'</div>'+(s.comment?'<div style="font-size:12px;color:var(--text-dim);margin-top:6px">'+esc(s.comment)+'</div>':'')+bar+'</div>';
   }).join('');
 }
 function renderOverviewShares(shares){
   const el=document.getElementById('overview-shares');
   if(!shares.length){el.innerHTML='<div class="empty"><p>'+t('no_shares_ov')+'</p></div>';return;}
-  el.innerHTML=shares.slice(0,4).map(s=>'<div class="drive-item" style="padding:10px 14px"><div style="flex:1"><div style="font-weight:600;font-size:13px;color:var(--text-bright)">'+s.name+'</div><div style="font-family:monospace;font-size:11px;color:var(--text-dim)">'+s.path+'</div></div>'+(s.public?'<span class="tag warn">'+t('tag_pub_s')+'</span>':'<span class="tag">'+t('tag_priv_s')+'</span>')+(s.writable?'<span class="tag accent">R/W</span>':'')+'</div>').join('');
+  el.innerHTML=shares.slice(0,4).map(s=>'<div class="drive-item" style="padding:10px 14px"><div style="flex:1"><div style="font-weight:600;font-size:13px;color:var(--text-bright)">'+esc(s.name)+'</div><div style="font-family:monospace;font-size:11px;color:var(--text-dim)">'+esc(s.path)+'</div></div>'+(s.public?'<span class="tag warn">'+t('tag_pub_s')+'</span>':'<span class="tag">'+t('tag_priv_s')+'</span>')+(s.writable?'<span class="tag accent">R/W</span>':'')+'</div>').join('');
 }
 
 // Dienste je Freigabe (services.py): ohne Angabe SMB und WebDAV an, FTP aus
@@ -2278,10 +2280,10 @@ async function openShareModal(share){
   document.querySelectorAll('#share-services-chips .chip').forEach(c=>c.classList.toggle('active',!!svc[c.dataset.svc]));
   // User chips
   const selUsers=share?(share.users||[]):[];
-  document.getElementById('share-users-chips').innerHTML=_allUsers.map(u=>'<span class="chip'+(selUsers.includes(u.username)?' active':'')+'" onclick="this.classList.toggle(\'active\')">'+u.username+'</span>').join('')||'<span style="font-size:12px;color:var(--text-dim)">'+t('no_users_avail')+'</span>';
+  document.getElementById('share-users-chips').innerHTML=_allUsers.map(u=>'<span class="chip'+(selUsers.includes(u.username)?' active':'')+'" onclick="this.classList.toggle(\'active\')">'+esc(u.username)+'</span>').join('')||'<span style="font-size:12px;color:var(--text-dim)">'+t('no_users_avail')+'</span>';
   // Group chips
   const selGroups=share?(share.groups||[]):[];
-  document.getElementById('share-groups-chips').innerHTML=_allGroups.map(g=>'<span class="chip'+(selGroups.includes(g.name)?' active':'')+'" onclick="this.classList.toggle(\'active\')">'+g.name+'</span>').join('')||'<span style="font-size:12px;color:var(--text-dim)">'+t('no_groups_avail')+'</span>';
+  document.getElementById('share-groups-chips').innerHTML=_allGroups.map(g=>'<span class="chip'+(selGroups.includes(g.name)?' active':'')+'" onclick="this.classList.toggle(\'active\')">'+esc(g.name)+'</span>').join('')||'<span style="font-size:12px;color:var(--text-dim)">'+t('no_groups_avail')+'</span>';
   openModal('modal-share');
 }
 async function saveShare(){
@@ -2289,21 +2291,21 @@ async function saveShare(){
   const users=[...document.querySelectorAll('#share-users-chips .chip.active')].map(c=>c.textContent);
   const groups=[...document.querySelectorAll('#share-groups-chips .chip.active')].map(c=>c.textContent);
   const body={name:document.getElementById('share-name').value.trim(),path:document.getElementById('share-path').value.trim(),comment:document.getElementById('share-comment').value.trim(),writable:document.getElementById('share-writable').checked,public:document.getElementById('share-public').checked,users,groups,timemachine:document.getElementById('share-timemachine').checked,timemachine_max_gb:parseInt(document.getElementById('share-tm-size').value,10)||0,services:Object.fromEntries([...document.querySelectorAll('#share-services-chips .chip')].map(c=>[c.dataset.svc,c.classList.contains('active')]))};
-  try{if(editName){await api('PUT','/shares/'+editName,body);toast(t('share_updated'));}else{await api('POST','/shares',body);toast(t('share_created'));}closeModal('modal-share');loadShares();}catch(e){toast(e.message,true);}
+  try{if(editName){await api('PUT','/shares/'+encodeURIComponent(editName),body);toast(t('share_updated'));}else{await api('POST','/shares',body);toast(t('share_created'));}closeModal('modal-share');loadShares();}catch(e){toast(e.message,true);}
 }
-async function deleteShare(n){if(!confirm(t('confirm_del_share',{n})))return;try{await api('DELETE','/shares/'+n);toast(t('deleted'));loadShares();}catch(e){toast(e.message,true);}}
+async function deleteShare(n){if(!confirm(tRaw('confirm_del_share',{n})))return;try{await api('DELETE','/shares/'+encodeURIComponent(n));toast(t('deleted'));loadShares();}catch(e){toast(e.message,true);}}
 
 // ── Users ──
 async function loadUsers(){
   const grid=document.getElementById('users-grid');grid.innerHTML='<div class="empty" style="grid-column:1/-1"><span class="spinner"></span></div>';
   try{const users=await api('GET','/users');_allUsers=users;
     if(!users.length){grid.innerHTML='<div class="empty" style="grid-column:1/-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg><p>'+t('no_users')+'</p></div>';return;}
-    grid.innerHTML=users.map(u=>'<div class="card"><div class="card-header"><div><div class="card-title">'+u.username+'</div><div class="card-sub">'+t('samba_user')+'</div></div><div class="card-actions"><button class="btn btn-ghost btn-sm btn-icon" title="'+t('modal_change_pw')+'" onclick="openUserModal(\''+u.username+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button><button class="btn btn-danger btn-sm btn-icon" title="'+t('title_delete')+'" onclick="deleteUser(\''+u.username+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button></div></div>'+(u.groups&&u.groups.length?'<div style="display:flex;gap:4px;flex-wrap:wrap">'+u.groups.map(g=>'<span class="tag accent">👥 '+g+'</span>').join('')+'</div>':'')+'</div>').join('');
+    grid.innerHTML=users.map(u=>'<div class="card"><div class="card-header"><div><div class="card-title">'+esc(u.username)+'</div><div class="card-sub">'+t('samba_user')+'</div></div><div class="card-actions"><button class="btn btn-ghost btn-sm btn-icon" title="'+t('modal_change_pw')+'" onclick="openUserModal(\''+escJs(u.username)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></button><button class="btn btn-danger btn-sm btn-icon" title="'+t('title_delete')+'" onclick="deleteUser(\''+escJs(u.username)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button></div></div>'+(u.groups&&u.groups.length?'<div style="display:flex;gap:4px;flex-wrap:wrap">'+u.groups.map(g=>'<span class="tag accent">👥 '+esc(g)+'</span>').join('')+'</div>':'')+'</div>').join('');
   }catch(e){grid.innerHTML='<div class="empty" style="grid-column:1/-1;color:var(--danger)">'+esc(e.message)+'</div>';}
 }
 function openUserModal(u){document.getElementById('user-edit-name').value=u||'';document.getElementById('user-modal-title').textContent=u?t('modal_change_pw'):t('modal_new_user');document.getElementById('user-name').value=u||'';document.getElementById('user-password').value='';document.getElementById('user-name-group').style.display=u?'none':'block';openModal('modal-user');}
-async function saveUser(){const e=document.getElementById('user-edit-name').value;const u=e||document.getElementById('user-name').value.trim();const p=document.getElementById('user-password').value;if(!u||!p){toast(t('err_user_pw'),true);return;}try{if(e){await api('PUT','/users/'+e,{password:p});toast(t('pw_changed'));}else{await api('POST','/users',{username:u,password:p});toast(t('user_created'));}closeModal('modal-user');loadUsers();}catch(e2){toast(e2.message,true);}}
-async function deleteUser(u){if(!confirm(t('confirm_del_user',{n:u})))return;try{await api('DELETE','/users/'+u);toast(t('deleted'));loadUsers();loadGroups();}catch(e){toast(e.message,true);}}
+async function saveUser(){const e=document.getElementById('user-edit-name').value;const u=e||document.getElementById('user-name').value.trim();const p=document.getElementById('user-password').value;if(!u||!p){toast(t('err_user_pw'),true);return;}try{if(e){await api('PUT','/users/'+encodeURIComponent(e),{password:p});toast(t('pw_changed'));}else{await api('POST','/users',{username:u,password:p});toast(t('user_created'));}closeModal('modal-user');loadUsers();}catch(e2){toast(e2.message,true);}}
+async function deleteUser(u){if(!confirm(tRaw('confirm_del_user',{n:u})))return;try{await api('DELETE','/users/'+encodeURIComponent(u));toast(t('deleted'));loadUsers();loadGroups();}catch(e){toast(e.message,true);}}
 
 // ── Groups ──
 async function loadGroups(){
@@ -2311,7 +2313,7 @@ async function loadGroups(){
   try{const groups=await api('GET','/groups');_allGroups=groups;
     if(!groups.length){grid.innerHTML='<div class="empty" style="grid-column:1/-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/></svg><p>'+t('no_groups')+'</p></div>';return;}
     _groupsCache=groups;
-    grid.innerHTML=groups.map((g,idx)=>'<div class="card"><div class="card-header"><div><div class="card-title">'+g.name+'</div><div class="card-sub">'+g.members.length+' '+t('members_label')+'</div></div><div class="card-actions"><button class="btn btn-ghost btn-sm btn-icon" title="'+t('title_edit')+'" onclick="openGroupModal(_groupsCache['+idx+'])"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button><button class="btn btn-danger btn-sm btn-icon" title="'+t('title_delete')+'" onclick="deleteGroup(\''+g.name+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button></div></div><div style="display:flex;gap:4px;flex-wrap:wrap">'+g.members.map(m=>'<span class="tag">'+m+'</span>').join('')+'</div></div>').join('');
+    grid.innerHTML=groups.map((g,idx)=>'<div class="card"><div class="card-header"><div><div class="card-title">'+esc(g.name)+'</div><div class="card-sub">'+g.members.length+' '+t('members_label')+'</div></div><div class="card-actions"><button class="btn btn-ghost btn-sm btn-icon" title="'+t('title_edit')+'" onclick="openGroupModal(_groupsCache['+idx+'])"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button><button class="btn btn-danger btn-sm btn-icon" title="'+t('title_delete')+'" onclick="deleteGroup(\''+g.name+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button></div></div><div style="display:flex;gap:4px;flex-wrap:wrap">'+g.members.map(m=>'<span class="tag">'+esc(m)+'</span>').join('')+'</div></div>').join('');
   }catch(e){grid.innerHTML='<div class="empty" style="grid-column:1/-1;color:var(--danger)">'+esc(e.message)+'</div>';}
 }
 async function openGroupModal(g){
@@ -2322,7 +2324,7 @@ async function openGroupModal(g){
   document.getElementById('group-name').readOnly=!!g;
   document.getElementById('group-name-group').style.display=g?'none':'block';
   const sel=g?(g.members||[]):[];
-  document.getElementById('group-members-chips').innerHTML=_allUsers.map(u=>'<span class="chip'+(sel.includes(u.username)?' active':'')+'" onclick="this.classList.toggle(\'active\')">'+u.username+'</span>').join('')||'<span style="font-size:12px;color:var(--text-dim)">'+t('no_users_avail')+'</span>';
+  document.getElementById('group-members-chips').innerHTML=_allUsers.map(u=>'<span class="chip'+(sel.includes(u.username)?' active':'')+'" onclick="this.classList.toggle(\'active\')">'+esc(u.username)+'</span>').join('')||'<span style="font-size:12px;color:var(--text-dim)">'+t('no_users_avail')+'</span>';
   openModal('modal-group');
 }
 async function saveGroup(){
@@ -2330,8 +2332,8 @@ async function saveGroup(){
   const n=e||document.getElementById('group-name').value.trim();
   const members=[...document.querySelectorAll('#group-members-chips .chip.active')].map(c=>c.textContent);
   if(!n){toast(t('err_group_name'),true);return;}
-  try{if(e){await api('PUT','/groups/'+e,{members});toast(t('group_updated'));}else{await api('POST','/groups',{name:n,members});toast(t('group_created'));}closeModal('modal-group');loadGroups();loadUsers();}catch(e2){toast(e2.message,true);}}
-async function deleteGroup(n){if(!confirm(t('confirm_del_group',{n})))return;try{await api('DELETE','/groups/'+n);toast(t('deleted'));loadGroups();}catch(e){toast(e.message,true);}}
+  try{if(e){await api('PUT','/groups/'+encodeURIComponent(e),{members});toast(t('group_updated'));}else{await api('POST','/groups',{name:n,members});toast(t('group_created'));}closeModal('modal-group');loadGroups();loadUsers();}catch(e2){toast(e2.message,true);}}
+async function deleteGroup(n){if(!confirm(tRaw('confirm_del_group',{n})))return;try{await api('DELETE','/groups/'+encodeURIComponent(n));toast(t('deleted'));loadGroups();}catch(e){toast(e.message,true);}}
 
 // ── Folder Browser ──
 let _browserTarget=null,_browserSelected=null;
@@ -2368,7 +2370,7 @@ async function browseTo(path){
     _browserSelected=path;
     const sel=document.getElementById('browser-selected');
     sel.textContent=t('cur_path')+path;sel.style.display='block';
-    document.getElementById('browser-breadcrumb').innerHTML=d.breadcrumb.map((p,i)=>{const last=i===d.breadcrumb.length-1;const sep=i>0?'<span class="bc-sep"> / </span>':'';const lb=p.name==='/'?'⌂':p.name;return last?sep+'<span class="bc-part current">'+lb+'</span>':sep+'<span class="bc-part" onclick="browseTo(\''+p.path+'\')">'+lb+'</span>';}).join('');
+    document.getElementById('browser-breadcrumb').innerHTML=d.breadcrumb.map((p,i)=>{const last=i===d.breadcrumb.length-1;const sep=i>0?'<span class="bc-sep"> / </span>':'';const lb=p.name==='/'?'⌂':esc(p.name);return last?sep+'<span class="bc-part current">'+lb+'</span>':sep+'<span class="bc-part" onclick="browseTo(\''+escJs(p.path)+'\')">'+lb+'</span>';}).join('');
     const rows=[];
     if(d.parent)rows.push('<div class="b-entry up" onclick="browseTo(\''+escJs(d.parent)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg><span style="color:var(--text-dim)">'+t('up')+'</span></div>');
     if(!d.entries.length)rows.push('<div style="padding:20px;text-align:center;color:var(--text-dim);font-size:13px">'+t('no_subdirs')+'</div>');
@@ -2381,10 +2383,10 @@ function highlightEntry(p){document.querySelectorAll('#browser-list .b-entry').f
 function confirmBrowser(){const p=_browserSelected||document.getElementById('browser-manual-path').value.trim();if(!p){toast(t('pls_select_folder'),true);return;}if(_browserTarget){document.getElementById(_browserTarget).value=p;if(_browserTarget==='mount-name'){document.getElementById('mount-preview').textContent=p.startsWith('/')?p:'/media/'+p;}}closeModal('modal-browser');}
 async function promptNewFolder(){
   const parent=document.getElementById('browser-manual-path').value.trim()||'/media';
-  const name=prompt(t('new_folder_prompt',{p:parent}));
+  const name=prompt(tRaw('new_folder_prompt',{p:parent}));
   if(!name)return;
   const full=parent.replace(/\/$/,'')+'/'+name.replace(/[^a-zA-Z0-9_\-\.]/g,'_');
-  try{await api('POST','/mkdir',{path:full});toast(t('folder_created',{p:full}));browseTo(parent);}catch(e){toast(e.message,true);}
+  try{await api('POST','/mkdir',{path:full});toast(tRaw('folder_created',{p:full}));browseTo(parent);}catch(e){toast(e.message,true);}
 }
 
 // ── File Manager ──
@@ -2451,7 +2453,7 @@ async function loadSharing(){
     const co=document.getElementById('sh-collabora-tag');
     if(!st.collabora_enabled){co.textContent=t('clamav_off');co.className='tag';}
     else if(!st.collabora_url){co.textContent=t('collabora_no_url');co.className='tag warn';}
-    else{co.textContent=t('clamav_on')+' · '+st.collabora_url+' · '+t('collabora_links',{n:st.links_editable});co.className='tag accent';}
+    else{co.textContent=t('clamav_on')+' · '+st.collabora_url+' · '+tRaw('collabora_links',{n:st.links_editable});co.className='tag accent';}
     renderLocks(st);
     document.getElementById('sh-url-hint').style.display=st.url_is_fallback?'':'none';
     const w=document.getElementById('sh-status-warn');
@@ -2890,8 +2892,8 @@ async function loadFiles(path){
     // Breadcrumb
     document.getElementById('files-breadcrumb').innerHTML=d.breadcrumb.map((p,i)=>{
       const last=i===d.breadcrumb.length-1;const sep=i>0?'<span class="bc-sep"> / </span>':'';
-      const lb=p.name==='/'?'⌂':p.name;
-      return last?sep+'<span class="bc-part current">'+lb+'</span>':sep+'<span class="bc-part" onclick="loadFiles(\''+p.path+'\')">'+lb+'</span>';
+      const lb=p.name==='/'?'⌂':esc(p.name);
+      return last?sep+'<span class="bc-part current">'+lb+'</span>':sep+'<span class="bc-part" onclick="loadFiles(\''+escJs(p.path)+'\')">'+lb+'</span>';
     }).join('');
     // File list
     let rows=[_filesHeaderHtml()];
@@ -2920,13 +2922,13 @@ async function loadFiles(path){
     }
     if(!dirs.length&&!files.length&&!d.parent)rows.push('<div style="padding:30px;text-align:center;color:var(--text-dim)">'+t('empty_folder')+'</div>');
     list.innerHTML=rows.join('');
-    document.getElementById('files-status').textContent=t('files_status',{d:dirs.length,f:files.length});
+    document.getElementById('files-status').textContent=tRaw('files_status',{d:dirs.length,f:files.length});
   }catch(e){list.innerHTML='<div style="padding:20px;text-align:center;color:var(--danger)">'+esc(e.message)+'</div>';}
 }
 
 const _TEXT_EXT=new Set(['txt','md','yaml','yml','json','sh','py','js','ts','html','css','conf','cfg','ini','log','xml','csv','env','toml','properties','gitignore','dockerfile','bashrc','profile','sql','php','rb','rs','go','java','c','cpp','h']);
 function _isTextFile(name){const ext=name.split('.').pop().toLowerCase();return _TEXT_EXT.has(ext);}
-const _VIEW_EXT=new Set(['pdf','jpg','jpeg','png','gif','webp','svg','bmp','ico','avif','heic','mp4','webm','mov','m4v','ogv','mp3','m4a','wav','ogg','flac','aac','opus']);
+const _VIEW_EXT=new Set(['pdf','jpg','jpeg','png','gif','webp','bmp','ico','avif','heic','mp4','webm','mov','m4v','ogv','mp3','m4a','wav','ogg','flac','aac','opus']);
 function _isViewable(name){const ext=name.split('.').pop().toLowerCase();return _VIEW_EXT.has(ext)||_TEXT_EXT.has(ext);}
 function openFileViewer(path,name){
   const ext=name.split('.').pop().toLowerCase();
@@ -2967,20 +2969,26 @@ async function renameFile(path,oldName){
   try{await api('POST','/files/rename',{path,new_name:newName});toast(t('renamed'));loadFiles();}catch(e){toast(e.message,true);}
 }
 async function deleteFile(path,name){
-  if(!confirm(t('confirm_del_file',{n:name})))return;
+  if(!confirm(tRaw('confirm_del_file',{n:name})))return;
   try{await api('POST','/files/delete',{path});toast(t('deleted'));loadFiles();}catch(e){toast(e.message,true);}
 }
 async function openFileEdit(path,name){
-  document.getElementById('fileedit-title').textContent=t('edit_title',{n:name});
+  document.getElementById('fileedit-title').textContent=tRaw('edit_title',{n:name});
   document.getElementById('fileedit-path').value=path;
   document.getElementById('fileedit-content').value=t('loading');
+  document.getElementById('fileedit-content').readOnly=false;
+  document.getElementById('fileedit-save').disabled=false;
   openModal('modal-fileedit');
   try{
     const base=window.location.pathname.replace(/\/+$/,'');
     const r=await fetch(base+'/api/files/content?path='+encodeURIComponent(path));
     const d=await r.json();
     if(!r.ok)throw new Error(d.error||'Fehler');
-    document.getElementById('fileedit-content').value=d.content;
+    const ta=document.getElementById('fileedit-content');
+    ta.value=d.content;
+    ta.readOnly=!!d.readonly;
+    document.getElementById('fileedit-save').disabled=!!d.readonly;
+    if(d.readonly)toast(t('edit_readonly_not_utf8'),true,9000);
   }catch(e){document.getElementById('fileedit-content').value='';toast(e.message,true);closeModal('modal-fileedit');}
 }
 async function saveFileEdit(){
@@ -3080,7 +3088,7 @@ async function uploadFiles(fileList){
   loadFiles();
 }
 async function createFolderInFiles(){
-  const name=prompt(t('new_folder_in',{p:_filesPath}));
+  const name=prompt(tRaw('new_folder_in',{p:_filesPath}));
   if(!name)return;
   try{await api('POST','/mkdir',{path:_filesPath+'/'+name});toast(t('folder_label')+' '+t('saved').toLowerCase());loadFiles();}catch(e){toast(e.message,true);}
 }
@@ -3093,7 +3101,7 @@ async function loadSettingsBackupStatus(){
     const r=await api('GET','/settings/backup-status');
     if(r.available){
       const d=new Date(r.timestamp*1000);
-      el.textContent=t('settings_backup_ts',{ts:d.toLocaleString(t('date_locale'))});
+      el.textContent=tRaw('settings_backup_ts',{ts:d.toLocaleString(t('date_locale'))});
     }else{
       el.textContent=t('settings_no_backup');
     }

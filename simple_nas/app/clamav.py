@@ -8,6 +8,7 @@ directly.
 Verdicts: "clean", "infected", "too_large", "error".
 """
 
+import os
 import select
 import socket
 import struct
@@ -110,7 +111,7 @@ def scan_path(path, host, port, timeout=300):
     add-on sees the same path (it maps /media and /share); no size limit."""
     try:
         with _connect(host, port, timeout) as s:
-            s.sendall(b"zSCAN " + path.encode() + b"\0")
+            s.sendall(b"zSCAN " + os.fsencode(path) + b"\0")
             return _parse(_recv_all(s))
     except OSError as e:
         return "error", str(e)

@@ -38,6 +38,7 @@ import urllib.request
 
 from flask import Blueprint, Response, jsonify, request
 
+import mountcheck
 import safepath
 
 bp = Blueprint("remote_backup", __name__)
@@ -166,14 +167,52 @@ def _write_private(path, text):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+
+
+def _read_jobs_file(path):
+    """List of jobs, or None when the file is missing or not a valid job list."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
 
 
 def load_jobs():
-    try:
-        with open(_jobs_file(), encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
+    path = _jobs_file()
+    data = _read_jobs_file(path)
+    if data is not None:
+        return data
+    if not os.path.exists(path):
+        return []
+    # The file exists but is damaged. Never answer "no jobs" and let the next
+    # save overwrite it: keep the damaged file, fall back to the last good copy.
+    with _lock:
+        data = _read_jobs_file(path)        # another thread may have handled it meanwhile
+        if data is not None:
+            return data
+        if os.path.exists(path):
+            keep = f"{path}.corrupt-{time.strftime('%Y%m%d_%H%M%S')}"
+            try:
+                os.replace(path, keep)
+                print(f"[REMOTE-BACKUP] jobs.json ist beschaedigt - gesichert als {os.path.basename(keep)}", flush=True)
+            except OSError as e:
+                print(f"[REMOTE-BACKUP] jobs.json ist beschaedigt und konnte nicht gesichert werden: {e}", flush=True)
+                return []
+        data = _read_jobs_file(path + ".bak")
+        if data is not None:
+            try:
+                _write_private(path, json.dumps(data, indent=2))
+                print("[REMOTE-BACKUP] jobs.json aus jobs.json.bak wiederhergestellt", flush=True)
+            except OSError:
+                pass
+            return data
         return []
 
 
@@ -183,9 +222,16 @@ def save_jobs(jobs):
             os.makedirs(_dir(), mode=0o700, exist_ok=True)
         except OSError:
             pass
-        tmp = _jobs_file() + ".tmp"
+        cur = _jobs_file()
+        try:
+            if _read_jobs_file(cur) is not None:     # only a good file becomes the backup copy
+                with open(cur, encoding="utf-8") as f:
+                    _write_private(cur + ".bak", f.read())
+        except OSError:
+            pass
+        tmp = cur + ".tmp"
         _write_private(tmp, json.dumps(jobs, indent=2))
-        os.replace(tmp, _jobs_file())
+        os.replace(tmp, cur)
     cb = _cfg.get("on_change")
     if cb:
         try:
@@ -1040,8 +1086,29 @@ def _source_problem(src):
     return None
 
 
+def _known_mountpoints():
+    """Mount points the user has set up (mounts.json): only those can be 'missing'."""
+    return mountcheck.known_mountpoints(_cfg["data_dir"])
+
+
+def _target_problem(job):
+    """A local target below a drive that is not mounted right now would be written
+    to the system disk. Targets outside any known mount point are fine."""
+    t = job.get("target") or {}
+    if t.get("provider") != "local" or not t.get("path"):
+        return None
+    mp = mountcheck.under_missing_mount(t["path"], _known_mountpoints())
+    if mp:
+        return (f"Zielordner {t['path']} liegt auf {mp}, das Laufwerk ist nicht eingebunden - "
+                "nichts geschrieben, damit die Systemplatte nicht volläuft")
+    return None
+
+
 def _do_backup(job, log):
     jid = job["id"]
+    tp = _target_problem(job)
+    if tp:
+        raise RunError("Abgebrochen, nichts gesichert: " + tp)
     problems = [p for p in (_source_problem(s) for s in job["sources"]) if p]
     if problems:
         raise RunError("Abgebrochen, nichts gesichert: " + "; ".join(problems))
@@ -1307,6 +1374,9 @@ def test_connection(job, relocated=False):
     """relocated: the target of a job that already has backups was changed.
     Then nothing is created there - an empty folder would hide the mistake
     and the next backup would silently start a second archive from scratch."""
+    tp = _target_problem(job)
+    if tp:
+        raise RunError(tp)
     env = _prepare(job)
     try:
         if job["engine"] == "restic":
@@ -1484,15 +1554,16 @@ def api_test():
         job = normalize(body, existing, require_sources=False)
     except JobError as e:
         return _err(str(e))
-    job["id"] = existing["id"] if existing else "probe" + secrets.token_hex(3)
+    # Always a probe id: the test must neither store a host key in the saved job nor
+    # overwrite the run files (rclone.conf, password) of a backup running right now.
+    job["id"] = "probe" + secrets.token_hex(3)
     relocated = bool(existing and existing.get("initialized") and _conn_key(job) != _conn_key(existing))
     try:
         return jsonify({"ok": True, "message": test_connection(job, relocated)})
     except (RunError, OSError) as e:
         return _err(str(e))
     finally:
-        if not existing:
-            _cleanup_run_files(job["id"])
+        _cleanup_run_files(job["id"])
 
 
 def _enqueue_response(jid, kind, params=None, message="Gestartet"):
@@ -1583,6 +1654,8 @@ def api_ls(jid):
         return _err("Ungültiger Stand")
     try:
         path = _text(request.args.get("path", ""), "Pfad", 4000)
+        if any(part == ".." for part in path.replace("\\", "/").split("/")):
+            return _err("Ungültiger Pfad")
         return jsonify(list_dir(job, snap, path))
     except JobError as e:
         return _err(str(e))

@@ -36,6 +36,11 @@ def helper_call(action, arg1="", arg2="", arg3="", timeout=15):
             except Exception:
                 pass
         time.sleep(0.1)
+    # The helper is still busy with this command. Wait for its late answer and
+    # drop it, so it is not taken for the answer to the next command.
+    late = time.time() + 300
+    while time.time() < late and not os.path.exists(MOUNT_RESULT):
+        time.sleep(0.5)
     return 1, "Timeout"
 
 mounts = []
@@ -63,7 +68,7 @@ for m in mounts:
         # drive is found again by its file system UUID (if one was saved).
         found, how = devuuid.resolve(m)
         path = found or device
-        rc, out = helper_call("MOUNT", path, mountpoint, fstype)
+        rc, out = helper_call("MOUNT", path, mountpoint, fstype, timeout=120)
         if rc == 0:
             break
         # USB devices may not be ready immediately at boot — retry

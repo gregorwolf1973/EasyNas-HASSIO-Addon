@@ -20,6 +20,8 @@ def _split_key(key):
 
 
 class Limiter:
+    MAX_KEYS = 20000
+
     def __init__(self, clock=None):
         self._clock = clock or time.monotonic
         self._buckets = {}
@@ -47,6 +49,18 @@ class Limiter:
             q = self._buckets[key]
             if not q or q[-1] <= now - 3600:
                 self._buckets.pop(key, None)
+        # lock history: an expired lock is only kept while it still counts for the
+        # escalation (24 h after the last lockout, see lock())
+        for key, (until, _n, last) in list(self._locks.items()):
+            if until <= now and now - last > 24 * 3600:
+                self._locks.pop(key, None)
+        # hard cap, so a flood of made-up names cannot grow the tables without bound
+        if len(self._buckets) > self.MAX_KEYS:
+            for key in sorted(self._buckets, key=lambda k: self._buckets[k][-1])[:len(self._buckets) - self.MAX_KEYS // 2]:
+                self._buckets.pop(key, None)
+        if len(self._locks) > self.MAX_KEYS:
+            for key in sorted(self._locks, key=lambda k: self._locks[k][0])[:len(self._locks) - self.MAX_KEYS // 2]:
+                self._locks.pop(key, None)
 
     def hit(self, key, limit, window):
         """Record one event. Returns (allowed, retry_after_seconds)."""
@@ -69,8 +83,10 @@ class Limiter:
 
     def record(self, key):
         """Add an event without checking a limit (for failure counters)."""
+        now = self._clock()
         with self._lock:
-            self._buckets.setdefault(key, deque()).append(self._clock())
+            self._sweep(now)
+            self._buckets.setdefault(key, deque()).append(now)
 
     def locked(self, key, limit, window):
         return self.banned(key) or self.count(key, window) >= limit
@@ -81,6 +97,7 @@ class Limiter:
         First lockout 15 min, second 30, then 1 h, 2 h ... up to cap."""
         now = self._clock()
         with self._lock:
+            self._sweep(now)
             until, n, last = self._locks.get(key, (0, 0, 0))
             if last and now - last > decay:
                 n = 0

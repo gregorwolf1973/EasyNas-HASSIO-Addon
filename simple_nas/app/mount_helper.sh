@@ -84,6 +84,20 @@ while true; do
         ARG2=$(  echo "$line" | cut -d'|' -f3)
         ARG3=$(  echo "$line" | cut -d'|' -f4)
 
+        # Second barrier behind app.py: every path argument must be absolute, so
+        # nothing can be read as an option ("umount -a").
+        case "$ACTION" in
+            MOUNT|UMOUNT|UMOUNT_LAZY|FUSER|MKDIR|PARTLIST|PARTMKLABEL|PARTADD|PARTRM|MKFS|PARTPROBE)
+                case "$ARG1" in
+                    /*) ;;
+                    *) printf '1|Ungültiges Argument: %s\n' "$ARG1" > "$RESULT"; continue ;;
+                esac
+                case "$ARG2" in
+                    -*) printf '1|Ungültiges Argument: %s\n' "$ARG2" > "$RESULT"; continue ;;
+                esac
+                ;;
+        esac
+
         case "$ACTION" in
             MOUNT)
                 DEVICE="$ARG1"

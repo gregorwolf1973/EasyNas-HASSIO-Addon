@@ -67,11 +67,20 @@ if os.path.exists(meta) and (not os.path.exists(shares) or os.path.getsize(share
     os.makedirs(DATA_DIR, exist_ok=True)
     for fname in ("shares.json", "users.json", "groups.json", "mounts.json", "backups.json", "admin_auth.json",
                   "file_access.json", "share_links.json", "share_accounts.json", "share_auth.json",
-                  "crowdsec_setup.json"):
+                  "crowdsec_setup.json", "recycle.json"):
         src = os.path.join(AUTO_DIR, fname)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(DATA_DIR, fname))
             print(f"[RESTORE] {fname} restored")
+    # External backup jobs (contain the archive password): same path as app.py mirrors them to
+    rb_src = os.path.join(AUTO_DIR, "remote_backup", "jobs.json")
+    if os.path.exists(rb_src):
+        rb_dst_dir = os.path.join(DATA_DIR, "remote_backup")
+        os.makedirs(rb_dst_dir, mode=0o700, exist_ok=True)
+        rb_dst = os.path.join(rb_dst_dir, "jobs.json")
+        shutil.copy2(rb_src, rb_dst)
+        os.chmod(rb_dst, 0o600)
+        print("[RESTORE] remote_backup/jobs.json restored")
     samba_src = os.path.join(AUTO_DIR, "samba")
     if os.path.isdir(samba_src):
         samba_dst = os.path.join(DATA_DIR, "samba")
@@ -87,7 +96,7 @@ for f in shares users mounts groups backups share_links share_accounts; do
         echo '[]' > "/data/${f}.json"
     fi
 done
-chmod 600 /data/share_accounts.json 2>/dev/null || true
+chmod 600 /data/share_accounts.json /data/share_links.json /data/share_auth.json 2>/dev/null || true
 
 # Generate smb.conf
 python3 /app/generate_smb_conf.py "$WORKGROUP" "$NAS_NAME" "$SMB_PORT"
@@ -316,8 +325,8 @@ elif command -v avahi-daemon > /dev/null 2>&1; then
     # The image's default service files announce SSH, which this app does not offer
     rm -f /etc/avahi/services/ssh.service /etc/avahi/services/sftp-ssh.service
 
-    AVAHI_ERR=$(avahi-daemon --daemonize --no-chroot 2>&1)
-    if [ $? -eq 0 ]; then
+    # "if" keeps set -e from ending the script when avahi fails; the else branch is meant to run
+    if AVAHI_ERR=$(avahi-daemon --daemonize --no-chroot 2>&1); then
         bashio::log.info "Avahi daemon started (host name ${AVAHI_HOST:-default}.local, interface ${LAN_IFACE:-all})"
         sleep 1
         # Explicitly publish SMB service with friendly name (container hostname is ugly)
@@ -337,12 +346,20 @@ fi
 #    Bound to the LAN interface (default route) only. Home Assistant OS always has hassio, docker0 and
 #    veth interfaces besides the LAN one; bound to all of them, the multicast announcements never reached
 #    the LAN and the NAS did not show up in the Windows "Network" folder (issue #13, fix by @mirican).
-if command -v wsdd > /dev/null 2>&1; then
+WSDD_RUNNING_EXPECTED=false
+start_wsdd() {
     if [ -n "${LAN_IFACE}" ]; then
         python3 /usr/local/bin/wsdd --workgroup "${WORKGROUP}" --hostname "${NAS_NAME}" --interface "${LAN_IFACE}" &
-        bashio::log.info "WSDD started (WS-Discovery for Windows 10/11, interface=${LAN_IFACE}, hostname=${NAS_NAME})"
     else
         python3 /usr/local/bin/wsdd --workgroup "${WORKGROUP}" --hostname "${NAS_NAME}" &
+    fi
+}
+if command -v wsdd > /dev/null 2>&1; then
+    start_wsdd
+    WSDD_RUNNING_EXPECTED=true
+    if [ -n "${LAN_IFACE}" ]; then
+        bashio::log.info "WSDD started (WS-Discovery for Windows 10/11, interface=${LAN_IFACE}, hostname=${NAS_NAME})"
+    else
         bashio::log.warning "WSDD started on all interfaces (no default route found)"
     fi
 else
@@ -356,6 +373,48 @@ bashio::log.info "Network discovery active"
 python3 /app/llmnr_responder.py "${NAS_NAME}" &
 bashio::log.info "LLMNR responder started (\\\\${NAS_NAME} name resolution for Windows)"
 
+# ── Service watchdog ───────────────────────────────────────────
+# smbd, nmbd and wsdd run next to the web GUI without a supervisor. Every 60 s check that they
+# are alive and start a dead one again with the same command line as above. A service must be
+# seen dead on two checks in a row before it is touched: the Samba restart button in the GUI
+# (app.py) stops and starts smbd/nmbd itself within seconds and must not meet a second start.
+# At most one restart attempt per service per two minutes.
+(
+    declare -A missed tries
+    while true; do
+        sleep 60
+        for svc in smbd nmbd wsdd; do
+            case "${svc}" in
+                wsdd) [ "${WSDD_RUNNING_EXPECTED}" = "true" ] || continue
+                      pgrep -f '/usr/local/bin/wsdd' > /dev/null 2>&1 && alive=1 || alive=0 ;;
+                *)    pgrep -x "${svc}" > /dev/null 2>&1 && alive=1 || alive=0 ;;
+            esac
+            if [ "${alive}" = "1" ]; then
+                missed[${svc}]=0
+                tries[${svc}]=0
+                continue
+            fi
+            # A service that cannot run here at all (e.g. its port is taken) is left alone
+            # after five attempts instead of filling the log forever.
+            if [ "${tries[${svc}]:-0}" -ge 5 ]; then
+                continue
+            fi
+            missed[${svc}]=$(( ${missed[${svc}]:-0} + 1 ))
+            if [ "${missed[${svc}]}" -lt 2 ]; then
+                continue
+            fi
+            missed[${svc}]=0
+            tries[${svc}]=$(( ${tries[${svc}]:-0} + 1 ))
+            bashio::log.warning "${svc} is not running - starting it again (attempt ${tries[${svc}]} of 5)"
+            case "${svc}" in
+                smbd) smbd --foreground --no-process-group & ;;
+                nmbd) nmbd --foreground --no-process-group & ;;
+                wsdd) start_wsdd ;;
+            esac
+        done
+    done
+) &
+
 # ── Delayed smb.conf reload for slow-mounting USB drives ───────
 # Some USB drives take 60-120s to mount. The smb.conf generated above
 # may have marked those shares as inactive. This background job waits,
@@ -363,7 +422,7 @@ bashio::log.info "LLMNR responder started (\\\\${NAS_NAME} name resolution for W
 # become available without a manual restart.
 (
     sleep 90
-    NEW_CONF=$(python3 /app/generate_smb_conf.py "$WORKGROUP" "$NAS_NAME" "$SMB_PORT" 2>&1)
+    NEW_CONF=$(python3 /app/generate_smb_conf.py "$WORKGROUP" "$NAS_NAME" "$SMB_PORT" 2>&1) || true
     if echo "$NEW_CONF" | grep -q "inactive"; then
         # Still inactive — try again after another 90s
         sleep 90

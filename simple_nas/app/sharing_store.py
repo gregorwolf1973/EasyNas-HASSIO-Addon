@@ -15,11 +15,19 @@ import hashlib
 import os
 import re
 import secrets
+import threading
 import time
 import unicodedata
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:          # Windows: tests only
+    fcntl = None
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import mountcheck
 import safepath
 
 # Unambiguous alphabet: people read these links aloud and retype them.
@@ -58,6 +66,80 @@ def _path(name):
 LINKS = "share_links.json"
 ACCOUNTS = "share_accounts.json"
 COUNTERS = "share_counters.json"
+
+
+# ── locking ──────────────────────────────────────────────────────────────────
+# The admin app and the sandboxed share worker are two processes that read,
+# change and rewrite the same JSON files (links, accounts, counters), the worker
+# on several threads. Without a lock a login stamp or a download count can
+# overwrite a password change or a revoked session made a moment earlier.
+_rmw_lock = threading.RLock()
+_rmw_depth = 0
+LOCK_FILE = ".share_store.lock"
+
+
+@contextmanager
+def locked():
+    """Exclusive over threads (RLock) and processes (flock); re-entrant."""
+    global _rmw_depth
+    with _rmw_lock:
+        fd = None
+        if _rmw_depth == 0 and fcntl is not None:
+            try:
+                fd = os.open(_path(LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                fd = None                # no lock file possible: thread lock only
+        _rmw_depth += 1
+        try:
+            yield
+        finally:
+            _rmw_depth -= 1
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+
+def _atomic(fn):
+    def wrapper(*a, **kw):
+        with locked():
+            return fn(*a, **kw)
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+# Bytes of uploads in flight per link, so parallel uploads cannot each pass the
+# quota check against the same old total.
+_reserved = {}
+
+
+def reserve_upload(link_id, nbytes, quota_bytes):
+    """Count nbytes against the link quota or raise ShareError('err_quota').
+    Returns the amount to hand back to release_upload()."""
+    if not quota_bytes:
+        return 0
+    with locked():
+        used = int(_counters().get(link_id, {}).get("uploaded_bytes", 0))
+        if used + _reserved.get(link_id, 0) + nbytes > quota_bytes:
+            raise ShareError("err_quota")
+        _reserved[link_id] = _reserved.get(link_id, 0) + nbytes
+    return nbytes
+
+
+def release_upload(link_id, nbytes):
+    if not nbytes:
+        return
+    with _rmw_lock:
+        left = _reserved.get(link_id, 0) - nbytes
+        if left > 0:
+            _reserved[link_id] = left
+        else:
+            _reserved.pop(link_id, None)
 
 
 # ── upload names ─────────────────────────────────────────────────────────────
@@ -113,6 +195,16 @@ def extension_allowed(name, blocked=None, allowed=None):
         if allow and (not chain or chain[-1] not in allow):
             return False
     return True
+
+
+def hidden_part(rel):
+    """True if any part of a client-supplied relative path is hidden (starts with
+    '.') or an unfinished upload (ends with '.part'). Listings already hide such
+    entries; this keeps them out of reach by typing the URL (e.g. .recycle/)."""
+    for seg in str(rel or "").replace("\\", "/").split("/"):
+        if seg and seg != "." and (seg.startswith(".") or seg.endswith(".part")):
+            return True
+    return False
 
 
 def reserve_free_name(folder, name):
@@ -182,6 +274,7 @@ def _save_counters(c):
     _save(_path(COUNTERS), c, mirror=False)
 
 
+@_atomic
 def record_download(link_id, ip=""):
     c = _counters()
     e = c.setdefault(link_id, {"download_count": 0, "uploaded_bytes": 0})
@@ -191,6 +284,7 @@ def record_download(link_id, ip=""):
     _save_counters(c)
 
 
+@_atomic
 def record_upload(link_id, nbytes, ip=""):
     c = _counters()
     e = c.setdefault(link_id, {"download_count": 0, "uploaded_bytes": 0})
@@ -200,6 +294,7 @@ def record_upload(link_id, nbytes, ip=""):
     _save_counters(c)
 
 
+@_atomic
 def reset_counters(link_id):
     c = _counters()
     c.pop(link_id, None)
@@ -246,7 +341,9 @@ def validate_root(root, share_name="", file="", shares=(), allowed_roots=None):
     roots = allowed_roots or DEFAULT_SHARE_ROOTS
     if not any(safepath.is_within(safepath.real(r), real) for r in roots):
         raise ShareError("Pfad liegt außerhalb der für Freigaben erlaubten Ordner")
-    if not os.path.isdir(real):
+    # below /media and /mnt the drive must really be mounted: an empty mount point
+    # would take uploads onto the system disk
+    if not mountcheck.available(real, mountcheck.known_mountpoints(_data_dir)):
         raise ShareError("Ordner nicht gefunden oder nicht eingehängt")
     if file:
         if "/" in file or "\\" in file or file in (".", "..") or "\x00" in file:
@@ -361,8 +458,23 @@ def _raw_links():
     return l if isinstance(l, list) else []
 
 
+def secure_files():
+    """Tokens, password hashes and the signing key are not for other readers:
+    pull existing files down to mode 0600 (called at start)."""
+    for name in (LINKS, ACCOUNTS, "share_auth.json"):
+        try:
+            os.chmod(_path(name), 0o600)
+        except OSError:
+            pass
+
+
 def _save_links(links):
-    _save(_path(LINKS), links)
+    p = _path(LINKS)
+    _save(p, links)
+    try:
+        os.chmod(p, 0o600)               # holds the link tokens in clear text
+    except OSError:
+        pass
 
 
 def list_links():
@@ -384,6 +496,7 @@ def resolve_token(token):
     return get_link(link_id) if link_id else None
 
 
+@_atomic
 def create_link(body, created_by="admin", shares=(), allowed_roots=None):
     links = _raw_links()
     link = _normalise_link(body, None, shares, allowed_roots)
@@ -410,6 +523,7 @@ def _auth_relevant_changed(old, new):
             or sorted(old.get("users", [])) != sorted(new.get("users", [])))
 
 
+@_atomic
 def update_link(link_id, body, shares=(), allowed_roots=None):
     links = _raw_links()
     for i, l in enumerate(links):
@@ -423,6 +537,7 @@ def update_link(link_id, body, shares=(), allowed_roots=None):
     raise ShareError("Link nicht gefunden")
 
 
+@_atomic
 def delete_link(link_id):
     links = _raw_links()
     left = [l for l in links if l.get("id") != link_id]
@@ -432,6 +547,7 @@ def delete_link(link_id):
     reset_counters(link_id)
 
 
+@_atomic
 def rotate_token(link_id):
     links = _raw_links()
     for l in links:
@@ -443,6 +559,7 @@ def rotate_token(link_id):
     raise ShareError("Link nicht gefunden")
 
 
+@_atomic
 def disable_links_for_share(share_name):
     """When a Samba share is deleted, its links must not silently re-aim."""
     links = _raw_links()
@@ -501,6 +618,7 @@ def get_account(username):
     return None
 
 
+@_atomic
 def create_account(username, password, display_name="", created_by="admin"):
     username = (username or "").strip()
     if not USERNAME_RE.match(username):
@@ -525,6 +643,7 @@ def create_account(username, password, display_name="", created_by="admin"):
     return _public(acc)
 
 
+@_atomic
 def update_account(username, body):
     accounts = _raw_accounts()
     for a in accounts:
@@ -549,6 +668,7 @@ def update_account(username, body):
     raise ShareError("Konto nicht gefunden")
 
 
+@_atomic
 def delete_account(username):
     accounts = _raw_accounts()
     key = (username or "").strip().lower()
@@ -576,6 +696,7 @@ def check_account_password(username, password):
     return None
 
 
+@_atomic
 def touch_login(username):
     accounts = _raw_accounts()
     for a in accounts:

@@ -1,5 +1,34 @@
 # Changelog
 
+## 3.24.0
+Ergebnis einer Durchsicht des ganzen Codes auf Fehler und Sicherheitsluecken. Keine neuen Optionen, an den Einstellungen aendert sich nichts.
+
+**Sicherheit**
+- **Freigabe-Links: versteckte Ordner sind nicht mehr erreichbar.** Zeigte ein Link auf die Wurzel einer Freigabe, liess sich durch Eintippen der Adresse der Samba-Papierkorb (`.recycle`) mit den geloeschten Dateien aller Benutzer durchsehen und herunterladen, ebenso andere Ordner, deren Name mit einem Punkt beginnt. Die Liste zeigte sie nie an, gesperrt war aber nur der letzte Teil des Pfads. Jetzt wird jeder Teil geprueft - beim Ansehen, Herunterladen, ZIP, Hochladen, Loeschen und Bearbeiten.
+- **Verwaltung: Datei- und Laufwerksnamen koennen kein Skript mehr einschleusen.** Ein Datei- oder Ordnername mit Anfuehrungszeichen (per SMB, FTP oder Upload-Link angelegt) oder ein praeparierter Datentraegername konnte in der Verwaltungsoberflaeche ein Skript mit den Rechten des Administrators ausfuehren. Alle Namen werden jetzt vollstaendig maskiert.
+- **Dateivorschau:** Nur noch Bilder, PDF, Audio, Video und reiner Text werden im Browser angezeigt. SVG wird heruntergeladen, HTML und XML erscheinen als Text.
+- **Eingaben der Verwaltungs-API werden strenger geprueft:** Geraet und Einhaengepunkt beim Ein- und Aushaengen, Benutzer- und Gruppennamen (nur vorhandene Benutzer lassen sich aendern oder loeschen), Kommentar, Benutzer und Gruppen einer Freigabe. Zeilenumbrueche gelangen nicht mehr in `smb.conf` oder an den Einhaenge-Helfer.
+- **Dateirechte:** Die Sicherung der Einstellungen unter `/config/.simplenas` und die Dateien mit Link-Token, Sitzungsschluessel und Passwort-Hashes sind nur noch fuer root lesbar (bisher fuer alle, die `/config` lesen koennen).
+- Downloads von Links mit Passwort oder Konto werden vom Browser nicht mehr zwischengespeichert.
+- Das Image laedt wsdd von einem festen Stand mit Pruefsumme; die Python-Pakete haben feste Versionen.
+
+**Schutz vor Datenverlust**
+- **Laufwerk nicht eingehaengt: nichts landet mehr auf der Systemplatte.** Lokale und externe Backups mit lokalem Ziel sowie Uploads ueber Freigabe-Links schrieben in den leeren Einhaengeordner, wenn die Platte fehlte; der Verbindungstest meldete trotzdem "ok". Jetzt brechen sie mit einer klaren Meldung ab. Die Pruefung richtet sich nach den in Simple NAS eingerichteten Laufwerken und greift damit auch unter `/media` - dort galt eine Freigabe fuer Samba, WebDAV und FTP bisher immer als verfuegbar.
+- **Einstellungen werden atomar und mit Sperre gespeichert.** Zwei gleichzeitige Aenderungen oder ein Lesezugriff mitten im Schreiben konnten dazu fuehren, dass Freigaben, Benutzer, eingehaengte Laufwerke oder die Zaehler der Freigabe-Links verloren gingen. Das Download-Limit und das Upload-Kontingent eines Links lassen sich nicht mehr durch gleichzeitige Zugriffe ueberschreiten.
+- **Neuinstallation stellt auch die externen Backup-Auftraege wieder her** (samt Archiv-Passwort) und die Papierkorb-Einstellung. Bisher fehlten sie bei der automatischen Wiederherstellung.
+- **Beschaedigte Auftragsdatei der externen Backups** wird nicht mehr still durch eine leere Datei ersetzt: Simple NAS hebt sie auf und nimmt die letzte gute Kopie.
+- **Texteditor:** Dateien, die nicht in UTF-8 gespeichert sind, werden nur noch zum Lesen geoeffnet - bisher zerstoerte das Speichern ihre Umlaute. Dateien ueber 2 MB oeffnet der Editor nicht mehr. Gespeichert wird atomar.
+- **Lokale Backup-Auftraege:** Der Name darf keine Pfadteile mehr enthalten, die Zahl der aufbewahrten Sicherungen ist mindestens 1, und eine Sicherung darf 24 Stunden statt einer Stunde laufen.
+- **Symbolische Links im Dateimanager:** Loeschen, Umbenennen und Verschieben treffen den Link selbst, nicht mehr sein Ziel. Umbenennen ueberschreibt keine vorhandene Datei.
+
+**Stabilitaet**
+- **Start bricht nicht mehr ab, wenn Avahi nicht starten kann.** In diesem Fall beendete sich das Startskript, statt wie vorgesehen ohne Avahi weiterzumachen.
+- **Samba wird ueberwacht:** Beendet sich `smbd`, `nmbd` oder `wsdd` unerwartet, startet Simple NAS den Dienst nach spaetestens zwei Minuten neu und schreibt das ins Protokoll.
+- **Einhaengen:** Befehle an den Einhaenge-Helfer laufen nacheinander; eine verspaetete Antwort wird nicht mehr dem naechsten Befehl zugeordnet. Einhaengen darf zwei Minuten dauern statt 20 Sekunden.
+- Ein haengendes Laufwerk blockiert die Laufwerksliste nicht mehr (Zeitgrenze fuer `lsblk`, Dateisystem-Erkennung wird kurz zwischengespeichert).
+- Der Verbindungstest eines externen Backups veraendert weder den gespeicherten Serverschluessel noch die Dateien eines laufenden Auftrags.
+- Kleinere Korrekturen: Namen mit `&` oder `<` in Rueckfragen und Meldungen, Sonderzeichen in Freigabe-, Benutzer- und Gruppennamen in der Adresse, Pfade mit Leerzeichen im Notfallblatt, Dateinamen mit ungueltiger Kodierung beim Virenscan, Speicherverbrauch der Anmeldesperre.
+
 ## 3.23.2
 - Prebuilt images from GitHub Container Registry: installs and updates no
   longer build locally.
