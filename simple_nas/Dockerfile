@@ -42,8 +42,8 @@ RUN apk add --no-cache hd-idle \
 RUN apk add --no-cache restic rclone \
     || echo "WARNING: restic/rclone unavailable - external backups will be disabled at runtime"
 
-# Install Python packages
-RUN pip3 install --break-system-packages flask==3.1.3 werkzeug==3.1.9 jinja2==3.1.6 itsdangerous==2.2.0 click==8.5.1 markupsafe==3.0.4 blinker==1.9.0 psutil==7.2.2 waitress==3.0.2
+# Install Python packages (psutil unpinned: armv7 only has a prebuilt wheel for some versions)
+RUN pip3 install --break-system-packages flask==3.1.3 werkzeug==3.1.9 jinja2==3.1.6 itsdangerous==2.2.0 click==8.5.1 markupsafe==3.0.4 blinker==1.9.0 psutil waitress==3.0.2
 # WebDAV (webdav_enabled): WsgiDAV ohne seine Abhaengigkeiten passlib/bcrypt - die braucht nur seine
 # htpasswd-Anmeldung, Simple NAS meldet gegen die Samba-Benutzer an. Jinja2 kommt mit Flask.
 RUN pip3 install --break-system-packages --no-deps wsgidav==4.3.5 defusedxml==0.7.1 json5==0.17.3
