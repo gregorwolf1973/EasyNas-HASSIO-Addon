@@ -1516,6 +1516,24 @@ def _mounted_paths():
     return out
 
 
+def _kernel_partitions(name):
+    """Partitions the kernel found on a disk (/sys/class/block/<disk>/<part>).
+    Works even when the container may not open the block device itself."""
+    base = f"/sys/class/block/{name}"
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return []
+    return sorted((e for e in entries
+                   if os.path.exists(os.path.join(base, e, "partition"))),
+                  key=lambda e: (len(e), e))
+
+
+def _is_blank_disk(rc, out):
+    """True only if parted read the disk and found no partition table."""
+    return rc != 0 and bool(re.search(r"unrecogni[sz]ed disk label", out or "", re.I))
+
+
 @app.route("/api/disk/<name>/partitions", methods=["GET"])
 def api_disk_partitions(name):
     path = _safe_disk_path(name)
@@ -1528,15 +1546,30 @@ def api_disk_partitions(name):
     out = (out or "").replace('\\n', '\n')
     parsed = _parse_parted(out) if rc == 0 else None
     if not parsed:
-        # Disk might have no partition table at all — return blank layout
         try: sz_bytes = int(open(f"/sys/class/block/{name}/size").read().strip()) * 512
         except: sz_bytes = 0
+        disk = {"path": path, "name": name, "size_mib": sz_bytes / 1024 / 1024,
+                "table": "", "model": ""}
+        known = _kernel_partitions(name)
+        if _is_blank_disk(rc, out) and not known:
+            # Genuinely no partition table — blank layout, may be initialized.
+            return jsonify({"disk": disk, "partitions": [],
+                            "system_device": _is_system_disk(name),
+                            "raw_error": None})
+        # parted could not read the disk (e.g. "Operation not permitted" in
+        # the container) or the kernel knows partitions parted does not show.
+        # Never report this as "no partition table": that invites the user to
+        # unmount and initialize a full data disk (issue #21).
+        disk["table"] = None
+        mounted = _mounted_paths()
         return jsonify({
-            "disk": {"path": path, "name": name, "size_mib": sz_bytes / 1024 / 1024,
-                     "table": "", "model": ""},
+            "disk": disk,
             "partitions": [],
             "system_device": _is_system_disk(name),
-            "raw_error": out if rc != 0 else None,
+            "read_error": (out or "").strip() or f"parted failed (rc={rc})",
+            "kernel_partitions": [
+                {"device": f"/dev/{k}", "mountpoint": mounted.get(f"/dev/{k}")}
+                for k in known],
         })
     parsed["disk"]["name"] = name
     parsed["system_device"] = _is_system_disk(name)
@@ -1577,6 +1610,13 @@ def api_disk_init(name):
     if busy:
         listing = ", ".join(f"{d} → {m}" for d, m in busy)
         return jsonify({"error": f"Unmount first: {listing}"}), 409
+    # Only initialize a disk whose current layout parted could actually read
+    # (or that is verifiably blank). An unreadable disk is not an empty one.
+    rc_l, out_l = _helper_call("PARTLIST", path, timeout=15)
+    out_l = (out_l or "").replace('\\n', '\n')
+    if rc_l != 0 and not _is_blank_disk(rc_l, out_l):
+        return jsonify({"error": "Cannot read the current partition table of "
+                        f"{path} - refusing to initialize: {out_l.strip()}"}), 409
     rc, out = _helper_call("PARTMKLABEL", path, table, timeout=30)
     if rc != 0:
         return jsonify({"error": out or "mklabel failed"}), 500

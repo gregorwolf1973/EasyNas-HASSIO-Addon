@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.24.1
+**Schutz vor Datenverlust im Disk-Manager** (Issue #21)
+- **Eine nicht lesbare Platte gilt nicht mehr als leer.** Konnte `parted` die Platte nicht oeffnen (z. B. "Operation not permitted" im Container bei manchen USB-Bridges), zeigte der Disk-Manager "no partition table" und bot "Initialize partition table" an - auch fuer eingehaengte, volle Datenplatten. Jetzt erscheint "Cannot read this disk" mit der Fehlermeldung und den Partitionen, die das System kennt; aendern laesst sich dort nichts. Als leer gilt eine Platte nur noch, wenn `parted` sie gelesen und keine Partitionstabelle gefunden hat und der Kernel keine Partitionen meldet.
+- **Initialisieren nur bei lesbarer Platte:** Das Backend liest vor dem Anlegen einer neuen Partitionstabelle das Layout erneut und verweigert, wenn das nicht gelingt.
+- Ist eine Partition der Platte eingehaengt, wird "Initialize partition table" gar nicht erst angeboten.
+
 ## 3.24.0
 Ergebnis einer Durchsicht des ganzen Codes auf Fehler und Sicherheitsluecken. Keine neuen Optionen, an den Einstellungen aendert sich nichts.
 

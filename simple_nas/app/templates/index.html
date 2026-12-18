@@ -2038,8 +2038,22 @@ async function refreshDiskManager(){
 
 function renderDiskManager(d){
   const disk=d.disk||{}, parts=d.partitions||[];
+  if(d.read_error){
+    // parted could not read the disk: unknown layout, NOT an empty disk (#21)
+    document.getElementById('disk-mgr-info').textContent=(disk.model?(disk.model+' • '):'')+fmtMiB(disk.size_mib||0)+' • partition table unreadable';
+    const kp=d.kernel_partitions||[];
+    let h='<div class="warn-box" style="margin-bottom:10px;border-color:var(--danger)"><p><b>Cannot read this disk.</b> Its partition layout is unknown - this does not mean the disk is empty, so it cannot be changed here.</p>'
+         +'<p style="font-family:monospace;font-size:12px;white-space:pre-wrap">'+esc(d.read_error)+'</p>';
+    if(kp.length){
+      h+='<p>The system reports these partitions: '+kp.map(k=>esc(k.device)+(k.mountpoint?(' (mounted at '+esc(k.mountpoint)+')'):'')).join(', ')+'</p>';
+    }
+    h+='</div><div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;"><button class="btn btn-ghost btn-sm" onclick="refreshDiskManager()">↻ Refresh</button></div>';
+    document.getElementById('disk-mgr-body').innerHTML=h;
+    return;
+  }
   const info=(disk.model?(disk.model+' • '):'')+fmtMiB(disk.size_mib||0)+(disk.table?(' • '+disk.table.toUpperCase()):' • no partition table');
   document.getElementById('disk-mgr-info').textContent=info;
+  const anyMounted=parts.some(p=>!p.free&&p.mounted);
   let html='';
   if(!disk.table){
     html+='<div class="warn-box" style="margin-bottom:10px;"><p>No partition table found. Initialize one before creating partitions.</p></div>';
@@ -2072,7 +2086,8 @@ function renderDiskManager(d){
   // Footer actions
   html+='<div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">'
        +'<button class="btn btn-ghost btn-sm" onclick="refreshDiskManager()">↻ Refresh</button>'
-       +'<button class="btn btn-danger btn-sm" onclick="openPartInitModal()">Initialize partition table</button>'
+       +(anyMounted?'<span style="font-size:11px;color:var(--text-dim);align-self:center">Initialize: unmount all partitions first</span>'
+                   :'<button class="btn btn-danger btn-sm" onclick="openPartInitModal()">Initialize partition table</button>')
        +'</div>';
   document.getElementById('disk-mgr-body').innerHTML=html;
 }
