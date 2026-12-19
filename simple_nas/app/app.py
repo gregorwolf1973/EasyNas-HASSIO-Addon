@@ -1567,6 +1567,8 @@ def api_disk_partitions(name):
             "partitions": [],
             "system_device": _is_system_disk(name),
             "read_error": (out or "").strip() or f"parted failed (rc={rc})",
+            "protection_mode": _is_eperm(out) and _protection_mode_active(),
+            "no_device_access": _is_eperm(out),
             "kernel_partitions": [
                 {"device": f"/dev/{k}", "mountpoint": mounted.get(f"/dev/{k}")}
                 for k in known],
@@ -2006,23 +2008,57 @@ def api_delete_group(name):
 
 # ─────────────────────────── status API ─────────────────────────
 
+_PROTECTION_CACHE = [0.0, None]
+
+
+def _protection_from_supervisor():
+    """'protected' flag of this add-on from the Supervisor, or None if unknown.
+    /addons/self/info is open to every add-on (no hassio_api needed)."""
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        return None
+    try:
+        import urllib.request
+        req = urllib.request.Request("http://supervisor/addons/self/info",
+                                     headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            data = json.load(r).get("data") or {}
+        val = data.get("protected")
+        return bool(val) if val is not None else None
+    except Exception:
+        return None
+
+
 def _protection_mode_active():
     """Detect Home Assistant 'Protection mode' / 'Gesicherter Modus'.
 
-    When protection is enabled, the supervisor strips privileged capabilities
-    (notably CAP_SYS_ADMIN, bit 21) even though config.yaml requests them.
-    Without CAP_SYS_ADMIN we cannot mount drives, so we surface a clear warning.
+    The Supervisor keeps the requested capabilities (CAP_SYS_ADMIN …) even in
+    protection mode; what it drops is full_access, i.e. the device cgroup rule
+    for all devices. The container may then not open any disk ("Operation not
+    permitted" from parted, blkid, mount). So the CapEff check alone never
+    fired (issue #21): ask the Supervisor first, keep CapEff as fallback.
     """
-    try:
-        with open("/proc/self/status", "r") as fh:
-            for line in fh:
-                if line.startswith("CapEff:"):
-                    cap_eff = int(line.split()[1], 16)
-                    # CAP_SYS_ADMIN = 21
-                    return not (cap_eff & (1 << 21))
-    except Exception:
-        pass
-    return False
+    now = time.time()
+    if _PROTECTION_CACHE[1] is not None and now - _PROTECTION_CACHE[0] < 60:
+        return _PROTECTION_CACHE[1]
+    result = _protection_from_supervisor()
+    if result is None:
+        result = False
+        try:
+            with open("/proc/self/status", "r") as fh:
+                for line in fh:
+                    if line.startswith("CapEff:"):
+                        cap_eff = int(line.split()[1], 16)
+                        # CAP_SYS_ADMIN = 21
+                        result = not (cap_eff & (1 << 21))
+        except Exception:
+            pass
+    _PROTECTION_CACHE[0], _PROTECTION_CACHE[1] = now, result
+    return result
+
+
+def _is_eperm(text):
+    return bool(re.search(r"operation not permitted|permission denied", text or "", re.I))
 
 @app.route("/api/status")
 def api_status():

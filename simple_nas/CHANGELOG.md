@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.24.2
+**Schutzmodus wird wieder erkannt** (Issue #21)
+- Die Warnung "Gesicherter Modus aktiv" erschien nie: Sie pruefte, ob das Add-on CAP_SYS_ADMIN hat. Im Schutzmodus behaelt das Add-on diese Rechte aber, Home Assistant nimmt ihm nur den Zugriff auf die Laufwerke. Jetzt fragt das Add-on den Supervisor direkt nach dem Schutzmodus (Rueckfall: alte Pruefung).
+- Meldet `parted` im Disk-Manager "Operation not permitted", steht jetzt der Grund dabei und wie man ihn behebt: in den Add-on-Informationen den "Schutzmodus" ausschalten und das Add-on neu starten.
+
 ## 3.24.1
 **Schutz vor Datenverlust im Disk-Manager** (Issue #21)
 - **Eine nicht lesbare Platte gilt nicht mehr als leer.** Konnte `parted` die Platte nicht oeffnen (z. B. "Operation not permitted" im Container bei manchen USB-Bridges), zeigte der Disk-Manager "no partition table" und bot "Initialize partition table" an - auch fuer eingehaengte, volle Datenplatten. Jetzt erscheint "Cannot read this disk" mit der Fehlermeldung und den Partitionen, die das System kennt; aendern laesst sich dort nichts. Als leer gilt eine Platte nur noch, wenn `parted` sie gelesen und keine Partitionstabelle gefunden hat und der Kernel keine Partitionen meldet.

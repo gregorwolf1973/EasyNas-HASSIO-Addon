@@ -89,3 +89,39 @@ class DiskUnreadableTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProtectionModeTest(unittest.TestCase):
+    """Protection mode keeps CAP_SYS_ADMIN but removes device access (#21)."""
+
+    def setUp(self):
+        appmod._PROTECTION_CACHE[:] = [0.0, None]
+        self.addCleanup(lambda: appmod._PROTECTION_CACHE.__setitem__(slice(None), [0.0, None]))
+
+    def test_supervisor_flag_wins_over_capabilities(self):
+        with mock.patch.object(appmod, "_protection_from_supervisor", return_value=True):
+            self.assertTrue(appmod._protection_mode_active())
+
+    def test_supervisor_says_off(self):
+        with mock.patch.object(appmod, "_protection_from_supervisor", return_value=False):
+            self.assertFalse(appmod._protection_mode_active())
+
+    def test_fallback_to_capabilities(self):
+        with mock.patch.object(appmod, "_protection_from_supervisor", return_value=None), \
+             mock.patch("builtins.open", mock.mock_open(read_data="CapEff:\t0000000000000000\n")):
+            self.assertTrue(appmod._protection_mode_active())
+
+    def test_eperm_on_disk_reports_protection(self):
+        t = DiskUnreadableTest("test_permission_error_is_not_blank")
+        with mock.patch.object(appmod, "_protection_from_supervisor", return_value=True):
+            data, _ = t.call(lambda *a, **k: (1, DENIED), kernel_parts=["sdz1"])
+        t.doCleanups()
+        self.assertTrue(data["no_device_access"])
+        self.assertTrue(data["protection_mode"])
+
+    def test_other_read_error_no_access_hint(self):
+        t = DiskUnreadableTest("test_permission_error_is_not_blank")
+        data, _ = t.call(lambda *a, **k: (1, BLANK), kernel_parts=["sdz1"])
+        t.doCleanups()
+        self.assertFalse(data["no_device_access"])
+        self.assertFalse(data["protection_mode"])

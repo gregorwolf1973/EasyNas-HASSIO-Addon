@@ -1395,6 +1395,8 @@ const T={
     btn_smart_title:'SMART-Werte anzeigen',modal_smart_title:'SMART-Status',modal_close:'Schließen',
     stat_smart:'Laufwerks-Gesundheit',smart_refresh:'Aktualisieren',smart_on_demand:'SMART-Werte werden nur auf Anforderung abgefragt.',
     smart_passed_short:'OK',smart_failed_short:'FEHLER',smart_n_a:'k. A.',
+    dm_no_access_prot:'Ursache: Der Schutzmodus des Add-ons ist an. Home Assistant lässt das Add-on dann keine Laufwerke öffnen. Schalte in den Add-on-Informationen den „Schutzmodus“ aus und starte das Add-on neu.',
+    dm_no_access:'Das Add-on darf dieses Laufwerk nicht öffnen. Meist ist der „Schutzmodus“ des Add-ons an: in den Add-on-Informationen ausschalten und das Add-on neu starten.',
     protection_title:'⚠ Gesicherter Modus aktiv',
     protection_body:'Der Schutzmodus des Add-ons ist in Home Assistant aktiviert. Ohne erweiterte Rechte können keine Laufwerke gemountet, formatiert oder verwaltet werden. Bitte in den Add-on-Informationen den „Schutzmodus" deaktivieren und das Add-on neu starten.',
     smart_unavailable:'SMART-Daten nicht verfügbar',
@@ -1578,6 +1580,8 @@ const T={
     smart_passed:'PASSED',smart_failed:'FAILED',
     stat_smart:'Drive health',smart_refresh:'Refresh',smart_on_demand:'SMART values are only queried on request.',
     smart_passed_short:'OK',smart_failed_short:'FAILED',smart_n_a:'n/a',
+    dm_no_access_prot:'Cause: the add-on\'s protection mode is on. Home Assistant then does not let the add-on open any drive. Turn off "Protection mode" on the add-on info page and restart the add-on.',
+    dm_no_access:'The add-on is not allowed to open this drive. Usually the add-on\'s "Protection mode" is on: turn it off on the add-on info page and restart the add-on.',
     protection_title:'⚠ Protection mode is active',
     protection_body:'The add-on protection mode is enabled in Home Assistant. Without elevated privileges, drives cannot be mounted, formatted or managed. Please disable "Protection mode" on the add-on info page and restart the add-on.',
     smart_status:'Health status',smart_model:'Model',smart_serial:'Serial number',
@@ -2044,6 +2048,9 @@ function renderDiskManager(d){
     const kp=d.kernel_partitions||[];
     let h='<div class="warn-box" style="margin-bottom:10px;border-color:var(--danger)"><p><b>Cannot read this disk.</b> Its partition layout is unknown - this does not mean the disk is empty, so it cannot be changed here.</p>'
          +'<p style="font-family:monospace;font-size:12px;white-space:pre-wrap">'+esc(d.read_error)+'</p>';
+    if(d.no_device_access){
+      h+='<p><b>'+esc(t(d.protection_mode?'dm_no_access_prot':'dm_no_access'))+'</b></p>';
+    }
     if(kp.length){
       h+='<p>The system reports these partitions: '+kp.map(k=>esc(k.device)+(k.mountpoint?(' (mounted at '+esc(k.mountpoint)+')'):'')).join(', ')+'</p>';
     }
