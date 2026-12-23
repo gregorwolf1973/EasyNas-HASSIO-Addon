@@ -56,6 +56,9 @@ configuration:
   trim_usb_unmap:
     name: Enable TRIM on USB adapters
     description: Many USB enclosures (e.g. with Realtek RTL9210 or ASMedia chips) support TRIM, but Linux does not enable it. With this option, Simple NAS turns TRIM on before each TRIM run for USB drives that report UNMAP support. Use at your own risk - a few adapters report TRIM but handle it incorrectly. Make a backup first. The system disk is never touched.
+  ntfs_auto_recover:
+    name: Repair NTFS drives after a power cut
+    description: After a power cut, NTFS drives are often marked as dirty. The fast ntfs3 driver then refuses them, and Simple NAS can mount them only with the much slower NTFS-3G or not at all. With this option, Simple NAS runs ntfsfix -d on such a drive before mounting it. This is not a replacement for chkdsk - it clears the mark and empties the NTFS journal; files written right before the power cut can be lost or damaged. Make a backup first. Drives with other damage and drives of a hibernated Windows (or one shut down with fast startup) are not touched.
   file_allowed_roots:
     name: Allowed folders
     description: Directories the file manager may open. Anything outside is refused. Only change this if you need to manage files outside the default folders.

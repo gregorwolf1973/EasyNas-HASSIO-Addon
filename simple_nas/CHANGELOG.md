@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.25.0
+**NTFS-Laufwerke nach einem Stromausfall reparieren** (Issue #22)
+- Neue Option `ntfs_auto_recover` (Standard: aus). Faellt der Strom aus, bleibt ein eingehaengtes NTFS-Laufwerk als "dirty" markiert. Der schnelle Kernel-Treiber `ntfs3` verweigert es dann; Simple NAS konnte es nur noch mit dem langsamen `ntfs-3g` oder gar nicht einhaengen. Mit der Option laeuft in diesem Fall einmal `ntfsfix -d`, danach wird wieder `ntfs3` benutzt.
+- Repariert wird nur, wenn allein die Markierung stoert. Laufwerke mit anderen Schaeden, eingehaengte Laufwerke und Laufwerke eines Windows im Ruhezustand (auch nach dem Herunterfahren mit Schnellstart) bleiben unberuehrt.
+- `ntfsfix` ersetzt kein `chkdsk`: Es leert das NTFS-Journal, und kurz vor dem Stromausfall geschriebene Dateien koennen fehlen oder beschaedigt sein. Deshalb ist die Option aus. Laeuft die Reparatur ohne neuen Stromausfall wieder, hilft nur `chkdsk` an einem Windows-PC.
+- Verweigert `ntfs3` ein Laufwerk, steht das jetzt samt Grund im Add-on-Protokoll.
+
 ## 3.24.2
 **Schutzmodus wird wieder erkannt** (Issue #21)
 - Die Warnung "Gesicherter Modus aktiv" erschien nie: Sie pruefte, ob das Add-on CAP_SYS_ADMIN hat. Im Schutzmodus behaelt das Add-on diese Rechte aber, Home Assistant nimmt ihm nur den Zugriff auf die Laufwerke. Jetzt fragt das Add-on den Supervisor direkt nach dem Schutzmodus (Rueckfall: alte Pruefung).

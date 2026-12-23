@@ -161,6 +161,10 @@ ln -sf /config /homeassistant
 
 # Start privileged mount helper daemon (communicates via FIFO)
 bashio::log.info "Starting mount helper..."
+if bashio::config.true 'ntfs_auto_recover'; then
+    bashio::log.info "NTFS recovery is on (ntfs_auto_recover): volumes marked dirty get ntfsfix -d before mounting"
+    export NTFS_AUTO_RECOVER=true
+fi
 /app/mount_helper.sh &
 
 # Wait for FIFO to be ready

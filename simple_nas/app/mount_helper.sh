@@ -8,6 +8,10 @@ RESULT="/tmp/mount_result"
 # Aufräumen
 rm -f "$FIFO" "$RESULT"
 
+# fd 5 = add-on log. mount_fs runs inside $(...), so its plain output ends up
+# in the result for the web interface and not in the log.
+exec 5>&1
+
 # FIFO anlegen
 mkfifo "$FIFO" || { echo "FEHLER: mkfifo gescheitert"; exit 1; }
 
@@ -37,6 +41,97 @@ is_perm_error() {
     echo "$1" | grep -qiE "permission denied|operation not permitted|are you root"
 }
 
+# Option ntfs_auto_recover (Issue #22): after a power cut an NTFS volume carries
+# the "dirty" mark and ntfs3 refuses to mount it. "ntfsfix -d" clears the mark,
+# but it also empties the NTFS journal and makes real damage worse. Therefore:
+#   - only when the option is on, once per mount request
+#   - only on a volume that really is NTFS, is marked dirty and is not mounted
+#   - only when the mark is all that is wrong: ntfs-3g could mount the volume, or
+#     nothing but the mark itself differs between $MFT and $MFTMirr (see below)
+#   - never on a hibernated Windows (incl. fast startup): ntfsfix fails there,
+#     but has emptied the journal by then
+# All checks are read-only.
+NTFS_TRIED="/tmp/ntfs_recover_tried"
+NTFS_CHECK="/tmp/ntfs_check"
+NTFS_PROC="/proc/fs/ntfs3"
+
+# ntfs3 sets the dirty mark in record 3 ($Volume) of $MFT, but not in its copy
+# $MFTMirr. After a power cut under ntfs3 that record differs, and ntfs-3g and
+# its tools refuse the volume altogether (rc 13). ntfs3 can still read it: look
+# for the mark and for a hibernated Windows there. Returns the ntfs-3g codes:
+# 0 = only the mark, 14 = hibernated, 13 = anything else.
+ntfs_check_mark() {
+    local _STATE _HIB _F
+    mkdir -p "$NTFS_CHECK"
+    do_mount -t ntfs3 -o ro "$1" "$NTFS_CHECK" >/dev/null 2>&1 || return 13
+    _STATE=$(tail -n 1 "$NTFS_PROC/$(basename "$1")/volinfo" 2>/dev/null)
+    _HIB=""
+    for _F in "$NTFS_CHECK"/[Hh][Ii][Bb][Ee][Rr][Ff][Ii][Ll].[Ss][Yy][Ss]; do
+        [ -e "$_F" ] || continue
+        # an unused file starts with zeros
+        _HIB=$(head -c 4 "$_F" 2>/dev/null | od -An -tx1 | tr -d ' 0\n')
+        [ -r "$_F" ] || _HIB=unreadable
+    done
+    umount "$NTFS_CHECK" 2>/dev/null || return 13
+    [ -z "$_HIB" ] || return 14
+    [ "$_STATE" = "dirty" ] || return 13
+    return 0
+}
+
+ntfs_recover() {
+    local _DEV _RC _OUT _DIRTY
+    [ -e "$NTFS_TRIED" ] && return 1
+    _DEV=$(readlink -f "$1" 2>/dev/null)
+    [ -n "$_DEV" ] || _DEV="$1"
+    [ "$(blkid -p -o value -s TYPE "$_DEV" 2>/dev/null | head -1)" = "ntfs" ] || return 1
+    if [ "${NTFS_AUTO_RECOVER:-false}" != "true" ]; then
+        echo "[mount_helper] ntfs3 refused $_DEV. After a power cut this is usually the dirty mark - see the option ntfs_auto_recover in the documentation." >&5
+        return 1
+    fi
+    if grep -q "^$_DEV " /proc/mounts 2>/dev/null; then
+        echo "[mount_helper] NTFS recovery: $_DEV is mounted — skipped" >&5
+        return 1
+    fi
+    _DIRTY=no
+    _OUT=$(ntfs-3g.probe --readwrite "$_DEV" 2>&1)
+    _RC=$?
+    case $_RC in
+        0|15)   # 15 = Windows did not close the journal cleanly
+            ntfsinfo -f -m "$_DEV" 2>/dev/null | grep -q "Volume Flags:.*DIRTY" && _DIRTY=yes ;;
+        13)
+            # records are compared in order, so "record 3" means 0 to 2 are fine
+            if echo "$_OUT" | grep -q 'MFTMirr does not match .MFT (record 3)'; then
+                ntfs_check_mark "$_DEV"
+                _RC=$?
+                [ $_RC -eq 0 ] && _DIRTY=yes
+            fi ;;
+    esac
+    case $_RC in
+        0|15) ;;
+        14)
+            echo "[mount_helper] NTFS recovery: Windows is hibernated or was shut down with fast startup on $_DEV — not touched. Shut Windows down completely (shutdown /s /t 0) first." >&5
+            return 1 ;;
+        *)
+            echo "[mount_helper] NTFS recovery: $_DEV is damaged beyond the dirty mark or in use (rc=$_RC) — not touched, run chkdsk on a Windows PC" >&5
+            return 1 ;;
+    esac
+    if [ "$_DIRTY" != "yes" ]; then
+        echo "[mount_helper] NTFS recovery: $_DEV is not marked dirty — nothing to repair" >&5
+        return 1
+    fi
+    : > "$NTFS_TRIED"
+    echo "[mount_helper] NTFS recovery: $_DEV is marked dirty — running ntfsfix -d" >&5
+    _OUT=$(ntfsfix -d "$_DEV" 2>&1)
+    _RC=$?
+    echo "$_OUT" | sed 's/^/[mount_helper]   ntfsfix: /' >&5
+    if [ $_RC -ne 0 ]; then
+        echo "[mount_helper] NTFS recovery failed (rc=$_RC) — run chkdsk on a Windows PC" >&5
+        return 1
+    fi
+    echo "[mount_helper] NTFS recovery done — trying ntfs3 again. If this comes back without another power cut, the drive has further damage: run chkdsk on a Windows PC." >&5
+    return 0
+}
+
 # Mount with a specific FS type. For NTFS, prefer the in-kernel ntfs3 driver
 # (Linux 5.15+, no FUSE required) and fall back to ntfs-3g (FUSE) only if the
 # kernel driver isn't available. HA-OS add-on containers expose no /dev/fuse,
@@ -48,8 +143,13 @@ mount_fs() {
             echo "[mount_helper] NTFS: trying kernel driver ntfs3 first"
             _OUT=$(do_mount -t ntfs3 "$@" 2>&1)
             _RC=$?
+            if [ $_RC -ne 0 ] && ntfs_recover "$1"; then
+                _OUT=$(do_mount -t ntfs3 "$@" 2>&1)
+                _RC=$?
+            fi
             if [ $_RC -ne 0 ]; then
                 echo "[mount_helper] ntfs3 failed ($_OUT) — falling back to ntfs-3g (FUSE)"
+                echo "[mount_helper] ntfs3 failed ($_OUT) — falling back to ntfs-3g (FUSE, slower)" >&5
                 _OUT=$(do_mount -t ntfs-3g "$@" 2>&1)
                 _RC=$?
             fi
@@ -106,6 +206,7 @@ while true; do
 
                 echo "[mount_helper] MOUNT: $DEVICE -> $MOUNTPOINT (fs=$FSTYPE)"
                 mkdir -p "$MOUNTPOINT" 2>/dev/null
+                rm -f "$NTFS_TRIED"
 
                 # Verify device exists
                 if [ ! -b "$DEVICE" ]; then

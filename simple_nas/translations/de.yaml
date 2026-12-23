@@ -56,6 +56,9 @@ configuration:
   trim_usb_unmap:
     name: TRIM bei USB-Adaptern freischalten
     description: Viele USB-Gehäuse (z. B. mit Realtek RTL9210 oder ASMedia) können TRIM, Linux schaltet es aber nicht ein. Mit dieser Option schaltet Simple NAS TRIM vor jedem TRIM-Lauf für USB-Laufwerke ein, die laut eigener Angabe UNMAP können. Auf eigenes Risiko - einige wenige Adapter melden TRIM und verarbeiten es fehlerhaft. Vorher sichern. Die System-Festplatte bleibt unberührt.
+  ntfs_auto_recover:
+    name: NTFS-Laufwerke nach Stromausfall reparieren
+    description: Nach einem Stromausfall sind NTFS-Laufwerke oft als „dirty“ markiert. Der schnelle Treiber ntfs3 verweigert sie dann, und Simple NAS kann sie nur mit dem viel langsameren NTFS-3G oder gar nicht einhängen. Mit dieser Option führt Simple NAS vor dem Einhängen ntfsfix -d aus. Das ersetzt kein chkdsk - es entfernt die Markierung und leert das NTFS-Journal; kurz vor dem Stromausfall geschriebene Dateien können fehlen oder beschädigt sein. Vorher sichern. Laufwerke mit anderen Schäden und Laufwerke eines Windows im Ruhezustand (auch nach Schnellstart-Herunterfahren) bleiben unberührt.
   file_allowed_roots:
     name: Erlaubte Ordner
     description: Verzeichnisse, die der Dateimanager oeffnen darf. Alles ausserhalb wird abgewiesen. Aendere das nur, wenn du Dateien ausserhalb der Standardordner verwalten musst.

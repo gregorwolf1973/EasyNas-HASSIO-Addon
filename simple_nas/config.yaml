@@ -1,6 +1,6 @@
 name: "Simple NAS"
 description: "Simple NAS with Samba shares and web GUI for drive management"
-version: "3.24.2"
+version: "3.25.0"
 image: ghcr.io/gregorwolf1973/{arch}-addon-simple_nas
 url: "https://github.com/gregorwolf1973/EasyNas-HASSIO-Addon"
 slug: "simple_nas"
@@ -49,6 +49,7 @@ options:
   hdd_idle_seconds: 0
   trim_interval_days: 0
   trim_usb_unmap: false
+  ntfs_auto_recover: false
   file_allowed_roots:
     - "/media"
     - "/mnt"
@@ -138,6 +139,7 @@ schema:
   hdd_idle_seconds: int(0,)
   trim_interval_days: int(0,)?
   trim_usb_unmap: bool?
+  ntfs_auto_recover: bool?
   file_allowed_roots:
     - "str?"
   sharing_enabled: bool

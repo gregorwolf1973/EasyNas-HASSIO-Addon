@@ -57,6 +57,7 @@ A full-featured NAS add-on for Home Assistant with Samba file sharing, a web-bas
 | `hdd_idle_seconds` | int | `0` | Spin down mounted drives after this many seconds of inactivity (0 = disabled). See "Drive spindown / power saving" below |
 | `trim_interval_days` | int | `0` | Run TRIM on mounted drives every this many days, `0` = off (e.g. `30` for monthly). See [SSD TRIM](#ssd-trim). |
 | `trim_usb_unmap` | bool | `false` | Turn TRIM on for USB adapters that report UNMAP support but are left without TRIM by Linux. At your own risk. See [SSD TRIM](#ssd-trim). |
+| `ntfs_auto_recover` | bool | `false` | Repair NTFS drives that are marked dirty after a power cut (`ntfsfix -d`), so the fast ntfs3 driver can mount them again. See [NTFS after a power cut](#ntfs-after-a-power-cut). |
 | `file_allowed_roots` | list | `/media`, `/mnt`, `/share`, `/config`, `/addon_configs` | Directories the file manager may open |
 | `sharing_enabled` | bool | `false` | Start the public sharing site on its own port (requires an admin password). See "Sharing files on the internet" below |
 | `share_port` | port | `8101` | Port of the public sharing site |
@@ -180,7 +181,19 @@ Simple NAS automatically resolves `/dev/sdX` device names to their stable `/dev/
 
 > ⚠️ **Devices that back the HA system (`/`, `/boot`, …) are marked SYSTEM** in the GUI and require explicit confirmation before mounting/unmounting.
 
-**Supported filesystems:** what the Home Assistant OS kernel can read – ext2/3/4, FAT/vfat, NTFS (via ntfs-3g), exFAT and a few more. **XFS is not supported:** the Home Assistant OS kernel does not contain it, and an add-on cannot add kernel modules. Mounting such a drive ends with a clear message; copy the data off on another computer and format the drive as ext4 (Drives tab → Format). **Macs, iPhones and exFAT/FAT:** these drives cannot store extended attributes, where Samba normally keeps the Finder metadata and other named streams. Simple NAS keeps the named streams of such shares in a separate store instead (`streams_depot`), so the iOS Files app can write there (without named streams it opens every file read-only), and resource forks go to `._*` companion files next to the file. The store starts empty with every add-on start, because exFAT/FAT give files new inode numbers on every load: Finder metadata such as tags does not survive a restart on these drives. The `._*` files are visible to Windows/Linux users. ext4 keeps everything and the folders tidier.
+**Supported filesystems:** what the Home Assistant OS kernel can read – ext2/3/4, FAT/vfat, NTFS (kernel driver ntfs3, otherwise ntfs-3g), exFAT and a few more. **XFS is not supported:** the Home Assistant OS kernel does not contain it, and an add-on cannot add kernel modules. Mounting such a drive ends with a clear message; copy the data off on another computer and format the drive as ext4 (Drives tab → Format). **Macs, iPhones and exFAT/FAT:** these drives cannot store extended attributes, where Samba normally keeps the Finder metadata and other named streams. Simple NAS keeps the named streams of such shares in a separate store instead (`streams_depot`), so the iOS Files app can write there (without named streams it opens every file read-only), and resource forks go to `._*` companion files next to the file. The store starts empty with every add-on start, because exFAT/FAT give files new inode numbers on every load: Finder metadata such as tags does not survive a restart on these drives. The `._*` files are visible to Windows/Linux users. ext4 keeps everything and the folders tidier.
+
+### NTFS after a power cut
+
+If the power fails while an NTFS drive is mounted, the drive stays marked as *dirty*. The kernel driver `ntfs3` refuses to mount such a drive. Depending on the state of the drive, Simple NAS then falls back to the much slower `ntfs-3g`, or the drive cannot be mounted at all (`$MFTMirr does not match $MFT`). The add-on log says `ntfs3 refused ...`.
+
+The cleanest repair is `chkdsk X: /f` on a Windows PC. If you cannot do that, set `ntfs_auto_recover: true` and restart the add-on. When `ntfs3` refuses a drive because of the mark, Simple NAS runs `ntfsfix -d` once and tries `ntfs3` again.
+
+- **`ntfsfix` is not `chkdsk`.** It repairs a few basic structures, empties the NTFS journal and clears the mark. Files written right before the power cut can be missing or damaged. Keep a backup.
+- **If the recovery runs again at the next start although there was no power cut**, the drive has damage that `ntfsfix` cannot repair. Run `chkdsk` then.
+- Only NTFS drives that are marked dirty and not mounted are repaired. **Drives with other damage are not touched**, because `ntfsfix` can make that worse.
+- **Hibernated Windows:** drives of a Windows that is hibernated or was shut down with fast startup are not touched. Shut Windows down completely first (`shutdown /s /t 0`).
+- What happened is written to the add-on log (`NTFS recovery: ...`).
 
 ---
 
