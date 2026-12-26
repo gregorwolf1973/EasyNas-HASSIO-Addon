@@ -1,6 +1,8 @@
 #!/bin/sh
 # Sandbox launcher for the public share worker. Runs inside a fresh mount
-# namespace (the parent starts it with `unshare --mount --propagation private`).
+# namespace (the parent starts it with `unshare --mount --propagation slave`):
+# drives the add-on mounts or unmounts later follow into the sandbox, but nothing
+# mounted in here gets out. A private copy kept unmounted drives busy.
 # It blinds the process to the sensitive trees and files, then drops to an
 # unprivileged uid with only the capabilities uploads need, and execs the
 # worker. If any step fails the process exits non-zero and app.py falls back to

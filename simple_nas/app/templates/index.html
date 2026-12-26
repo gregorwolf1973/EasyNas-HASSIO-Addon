@@ -1327,7 +1327,7 @@ const T={
     btn_do_mount:'Einhängen',btn_do_unmount:'Aushängen',fs_auto:'Automatisch',
     placeholder_backup_name:'z.B. NAS-Backup',placeholder_share_name:'z.B. Dokumente',placeholder_group_name:'z.B. familie',
     svc_active:'aktiv',svc_inactive:'inaktiv',
-    no_drives:'Keine Laufwerke',removable:'Wechseldatenträger',not_mounted:'nicht eingehängt',
+    no_drives:'Keine Laufwerke',tag_no_answer:'antwortet nicht',tag_no_answer_title:'Das Laufwerk beantwortet gerade keine Anfragen. Es ist entweder stark ausgelastet oder Kabel, Adapter oder Laufwerk haben ein Problem. Angezeigt wird, was das System schon weiß.',removable:'Wechseldatenträger',not_mounted:'nicht eingehängt',
     tag_system:'SYSTEM',
     btn_mount:'Einhängen',btn_unmount:'Aushängen',
     warn_sys_mount:'⚠️ <strong>Achtung!</strong> <code>{d}</code> gehört zur System-Festplatte. Das Ein-/Aushängen kann Home Assistant beschädigen!',
@@ -1509,7 +1509,7 @@ const T={
     btn_do_mount:'Mount',btn_do_unmount:'Unmount',fs_auto:'Auto',
     placeholder_backup_name:'e.g. NAS-Backup',placeholder_share_name:'e.g. Documents',placeholder_group_name:'e.g. family',
     svc_active:'active',svc_inactive:'inactive',
-    no_drives:'No drives',removable:'Removable',not_mounted:'not mounted',
+    no_drives:'No drives',tag_no_answer:'not responding',tag_no_answer_title:'The drive is not answering requests right now. It is either very busy, or the cable, adapter or drive has a problem. Shown is what the system already knows.',removable:'Removable',not_mounted:'not mounted',
     tag_system:'SYSTEM',
     btn_mount:'Mount',btn_unmount:'Unmount',
     warn_sys_mount:'⚠️ <strong>Warning!</strong> <code>{d}</code> belongs to the system disk. Mounting/unmounting may damage Home Assistant!',
@@ -1817,6 +1817,7 @@ function driveCard(d, partChildCount){
   const fs=d.fstype?'<span class="tag">'+esc(d.fstype)+'</span>':'';
   const rm=d.removable?'<span class="tag warn">'+t('removable')+'</span>':'';
   const sys=d.system_device?'<span class="tag" style="background:var(--danger);color:#fff">'+t('tag_system')+'</span>':'';
+  const hang=d.not_responding?'<span class="tag warn" title="'+t('tag_no_answer_title')+'">'+t('tag_no_answer')+'</span>':'';
   const byId=d.by_id?'<div style="font-family:monospace;font-size:10px;color:var(--text-dim);margin-top:2px;word-break:break-all">'+esc(d.by_id)+'</div>':'';
   // Mount status: disks themselves are never mounted (only their partitions are),
   // so suppress the misleading "not mounted" text on disk rows.
@@ -1836,7 +1837,7 @@ function driveCard(d, partChildCount){
   // SMART button: shown for every drive, queries parent disk
   const smartBtn = !parentDisk ? '' :
     '<button class="btn btn-ghost btn-sm btn-icon" title="'+t('btn_smart_title')+'" onclick="openSmartModal(\''+escJs(isDisk?d.name:parentDisk)+'\')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></button>';
-  const trimBtn = d.system_device ? '' :
+  const trimBtn = (d.system_device || d.not_responding) ? '' :
     '<button class="btn btn-ghost btn-sm" title="'+t('btn_trim_title')+'" onclick="startTrim(\''+escJs(d.mountpoint)+'\')">'+t('btn_trim')+'</button>';
   const btn=isDisk?(smartBtn+diskBtn):(mounted
     ?'<button class="btn btn-ghost btn-sm" onclick="openUnmountModal(\''+escJs(d.path)+'\',\''+escJs(d.mountpoint)+'\','+!!d.system_device+')">'+t('btn_unmount')+'</button>'+trimBtn+smartBtn+diskBtn
@@ -1858,7 +1859,7 @@ function driveCard(d, partChildCount){
     +'</svg>';
   const iconWrap = '<div class="drive-icon-wrap">'+iconSvg+caret+'</div>';
   const itemClass = 'drive-item'+(d.type==='part'?' is-part':'');
-  return '<div class="'+itemClass+'">'+iconWrap+'<div class="drive-info"><div class="drive-name">'+esc(d.path)+(d.size?' <span style="font-size:12px;color:var(--text-dim);font-weight:400">'+esc(d.size)+'</span>':'')+'</div><div class="drive-meta">'+model+label+fs+rm+sys+'</div>'+byId+'<div style="margin-top:4px">'+mi+'</div></div><div class="drive-actions">'+btn+'</div></div>';
+  return '<div class="'+itemClass+'">'+iconWrap+'<div class="drive-info"><div class="drive-name">'+esc(d.path)+(d.size?' <span style="font-size:12px;color:var(--text-dim);font-weight:400">'+esc(d.size)+'</span>':'')+'</div><div class="drive-meta">'+hang+model+label+fs+rm+sys+'</div>'+byId+'<div style="margin-top:4px">'+mi+'</div></div><div class="drive-actions">'+btn+'</div></div>';
 }
 
 let _mountDevice='',_mountFstype='',_unmountDevice='',_unmountMp='';

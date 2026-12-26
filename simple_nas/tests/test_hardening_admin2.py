@@ -397,18 +397,20 @@ class SymlinkTest(Base):
 
 class DriveTimeoutTest(Base):
     def test_lsblk_has_a_timeout_and_survives_it(self):
-        seen = {}
-        orig = nas.subprocess.run
+        asked = []
 
-        def fake(cmd, *a, **k):
-            seen.update(k)
-            raise subprocess.TimeoutExpired(cmd, k.get("timeout"))
-        nas.subprocess.run = fake
+        def fake(timeout, disk=None):
+            asked.append((disk, timeout))
+            raise subprocess.TimeoutExpired("lsblk", timeout)
+        saved = nas._lsblk, nas._real_disks
+        nas._lsblk, nas._real_disks = fake, lambda: ["zzz"]
         try:
-            self.assertEqual(nas.list_block_devices(), [])
+            # the drive stays in the list, marked as hanging (see test_drive_hang.py)
+            self.assertEqual([(d["name"], d["not_responding"]) for d in nas.list_block_devices()], [("zzz", True)])
         finally:
-            nas.subprocess.run = orig
-        self.assertEqual(seen.get("timeout"), nas.LSBLK_TIMEOUT)
+            nas._lsblk, nas._real_disks = saved
+            nas._HANG.update(active=False, time=0.0, devices=[])
+        self.assertEqual(asked, [(None, nas.LSBLK_TIMEOUT), ("zzz", nas.LSBLK_DISK_TIMEOUT)])
         self.assertLessEqual(nas.LSBLK_TIMEOUT, 10)
 
     def test_probe_is_cached(self):

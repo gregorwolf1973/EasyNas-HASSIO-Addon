@@ -55,11 +55,28 @@ def discard_supported(disk, sys_block="/sys/block"):
 # "Logical Block Provisioning" VPD page with LBPU=1 (UNMAP supported), but the
 # kernel leaves such disks in provisioning_mode "full", so fstrim says "not
 # supported". Writing "unmap" there enables TRIM until the disk is reconnected.
-# /sys is mounted read-only in the add-on, so a private read-write sysfs mount
-# is used for that single write. Opt-in (option trim_usb_unmap), because a few
-# bridges claim UNMAP support and then mishandle it.
+# /sys is mounted read-only in the add-on, so the values are written through a
+# read-write sysfs mount that only the writing process can see. Opt-in (option
+# trim_usb_unmap), because a few bridges claim UNMAP support and then mishandle it.
+#
+# The kernel only reads the drive's UNMAP limit while it enables TRIM by itself.
+# After switching it on by hand it sends up to 4 GiB per command, which ASMedia
+# bridges (limit just under 2 GiB) reject - and then the kernel turns TRIM off
+# again. So discard_max_bytes is lowered as well.
 
 SYSFS_RW = "/run/simple-nas-sysfs"
+UNMAP_MAX_BYTES = 1 << 30   # per command; large enough not to slow fstrim down
+MIB = 1 << 20
+
+# $1 = mount point, $2 = provisioning_mode file, $3 = discard_max_bytes file, $4 = limit
+_ENABLE_SCRIPT = """
+mount -t sysfs sysfs "$1" || exit 1
+printf unmap > "$1/$2" || exit 1
+printf %s "$4" > "$1/$3" && exit 0
+printf full > "$1/$2"
+echo "cannot limit the size of TRIM requests"
+exit 1
+"""
 
 
 def _read_bytes(path):
@@ -205,21 +222,43 @@ def describe(disk, info):
             f"LBPU {int(info['lbpu'])}, max_unmap {info['max_unmap']}, VPD from {info['vpd']})")
 
 
-def _mount_sysfs(target):
-    os.makedirs(target, exist_ok=True)
-    subprocess.run(["mount", "-t", "sysfs", "sysfs", target], check=True, capture_output=True, timeout=20)
+def unmap_limit(disk, max_unmap, sys_block="/sys/block"):
+    """Largest TRIM request in bytes that is safe for the disk.
 
-
-def _umount(target):
-    subprocess.run(["umount", target], capture_output=True, timeout=20)
+    max_unmap is what the drive reports (in logical blocks), 0 if unknown.
+    """
+    if not max_unmap:
+        return UNMAP_MAX_BYTES
     try:
-        os.rmdir(target)
+        with open(os.path.join(sys_block, disk, "queue", "logical_block_size")) as fh:
+            block = int(fh.read().strip() or 512)
+    except (OSError, ValueError):
+        block = 512
+    limit = min(max_unmap * block, UNMAP_MAX_BYTES)
+    # the kernel only takes multiples of the discard granularity
+    return limit // MIB * MIB if limit >= MIB else limit
+
+
+def _write_sysfs(mode_file, limit_file, limit):
+    """Set provisioning_mode to "unmap" and the request limit; both paths are relative to /sys.
+
+    Runs in its own mount namespace: the writable sysfs never shows up in the
+    add-on itself (nor in the public share site's sandbox) and is gone when the
+    process ends. Raises OSError if a value could not be written.
+    """
+    os.makedirs(SYSFS_RW, exist_ok=True)
+    done = subprocess.run(["unshare", "--mount", "--propagation", "private", "--", "/bin/sh", "-c",
+                           _ENABLE_SCRIPT, "trim", SYSFS_RW, mode_file, limit_file, str(limit)],
+                          capture_output=True, text=True, timeout=20)
+    try:
+        os.rmdir(SYSFS_RW)
     except OSError:
         pass
+    if done.returncode != 0:
+        raise OSError((done.stderr + done.stdout).strip() or f"exit code {done.returncode}")
 
 
-def enable_unmap(disk, sys_block="/sys/block", rw_root=SYSFS_RW, mount=_mount_sysfs, umount=_umount,
-                 ask_device=scsi_vpd):
+def enable_unmap(disk, sys_block="/sys/block", write=_write_sysfs, ask_device=scsi_vpd):
     """Switch a USB disk to provisioning_mode "unmap". Returns a short message.
 
     Only touches disks for which unmap_possible() is true; for everything else
@@ -232,20 +271,13 @@ def enable_unmap(disk, sys_block="/sys/block", rw_root=SYSFS_RW, mount=_mount_sy
         return None
     if not possible(info):
         return describe(disk, info)
+    sys_root = os.path.dirname(sys_block)
     try:
-        mount(rw_root)
+        write(os.path.relpath(provisioning_file(disk, sys_block), sys_root),
+              os.path.relpath(os.path.join(sys_block, disk, "queue", "discard_max_bytes"), sys_root),
+              unmap_limit(disk, info["max_unmap"], sys_block))
     except (OSError, subprocess.SubprocessError) as exc:
         return f"cannot enable TRIM on {disk}: {exc}"
-    try:
-        path = provisioning_file(disk, os.path.join(rw_root, "block"))
-        if not path:
-            return f"cannot enable TRIM on {disk}: provisioning_mode not found"
-        with open(path, "w") as fh:
-            fh.write("unmap")
-    except OSError as exc:
-        return f"cannot enable TRIM on {disk}: {exc}"
-    finally:
-        umount(rw_root)
     if discard_supported(disk, sys_block):
         return f"TRIM enabled on {disk} (provisioning_mode unmap)"
     return f"TRIM switched on for {disk}, but the kernel still reports no discard support"

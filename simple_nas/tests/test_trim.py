@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
@@ -178,21 +179,17 @@ class UnmapTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
         self.block = os.path.join(self.root, "block")
-        self.rw = os.path.join(self.root, "rw")
-        self.mounts = []
+        self.written = []
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def mount(self, target):
-        # the private read-write sysfs shows the same tree
-        os.makedirs(target, exist_ok=True)
-        os.symlink(self.block, os.path.join(target, "block"))
-        self.mounts.append(target)
-
-    def umount(self, target):
-        os.unlink(os.path.join(target, "block"))
-        self.mounts.remove(target)
+    def write(self, mode_file, limit_file, limit):
+        """Stands in for trim._write_sysfs: the paths are relative to /sys."""
+        self.written.append(limit)
+        with open(os.path.join(self.root, mode_file), "w") as fh:
+            fh.write("unmap")
+        self.assertTrue(os.path.exists(os.path.join(self.root, limit_file)))
 
     def test_reads_what_an_rtl9210_reports(self):
         fake_disk(self.root)
@@ -251,61 +248,102 @@ class UnmapTest(unittest.TestCase):
         os.makedirs(os.path.join(self.block, "sdz"))
         self.assertFalse(trim.unmap_possible("sdz", self.block))
 
-    def test_enable_writes_unmap_and_unmounts(self):
+    def test_enable_writes_unmap_with_a_limit(self):
         mode = fake_disk(self.root)
-        msg = trim.enable_unmap("sda", self.block, self.rw, mount=self.mount, umount=self.umount,
-                                ask_device=None)
+        msg = trim.enable_unmap("sda", self.block, write=self.write, ask_device=None)
         with open(mode) as fh:
             self.assertEqual(fh.read(), "unmap")
-        self.assertEqual(self.mounts, [])
+        self.assertEqual(self.written, [1 << 30])
         self.assertIn("still reports no discard", msg)   # the fake kernel does not react
 
     def test_enable_reports_success_when_kernel_accepts(self):
         fake_disk(self.root)
         discard = os.path.join(self.block, "sda", "queue", "discard_max_bytes")
 
-        def umount(target):
-            self.umount(target)
+        def write(mode_file, limit_file, limit):
             with open(discard, "w") as fh:
-                fh.write("2147450880\n")
-        msg = trim.enable_unmap("sda", self.block, self.rw, mount=self.mount, umount=umount)
+                fh.write(f"{limit}\n")
+        msg = trim.enable_unmap("sda", self.block, write=write)
         self.assertEqual(msg, "TRIM enabled on sda (provisioning_mode unmap)")
 
     def test_enable_on_usb_storage_after_asking_the_drive(self):
         mode = fake_disk(self.root, vpd=False, driver="usb-storage")
         ask = lambda disk, page: bytes([0, 0xB2, 0, 4, 0, 0x80, 0, 0]) if page == 0xB2 else b""
-        trim.enable_unmap("sda", self.block, self.rw, mount=self.mount, umount=self.umount, ask_device=ask)
+        trim.enable_unmap("sda", self.block, write=self.write, ask_device=ask)
         with open(mode) as fh:
             self.assertEqual(fh.read(), "unmap")
 
     def test_enable_explains_why_it_did_nothing(self):
         mode = fake_disk(self.root, lbpu=False)
-        msg = trim.enable_unmap("sda", self.block, self.rw, mount=self.mount, umount=self.umount,
-                                ask_device=None)
+        msg = trim.enable_unmap("sda", self.block, write=self.write, ask_device=None)
         self.assertIn("does not report UNMAP support", msg)
         with open(mode) as fh:
             self.assertEqual(fh.read().strip(), "full")
-        self.assertEqual(self.mounts, [])
+        self.assertEqual(self.written, [])
 
     def test_enable_is_silent_when_trim_already_works(self):
         fake_disk(self.root, discard=2147450880)
-        self.assertIsNone(trim.enable_unmap("sda", self.block, self.rw, mount=self.mount,
-                                            umount=self.umount, ask_device=None))
+        self.assertIsNone(trim.enable_unmap("sda", self.block, write=self.write, ask_device=None))
 
     def test_enable_leaves_other_disks_alone(self):
         mode = fake_disk(self.root, usb=False)
-        self.assertIsNone(trim.enable_unmap("sda", self.block, self.rw, mount=self.mount, umount=self.umount))
+        self.assertIsNone(trim.enable_unmap("sda", self.block, write=self.write))
         with open(mode) as fh:
             self.assertEqual(fh.read().strip(), "full")
-        self.assertEqual(self.mounts, [])
+        self.assertEqual(self.written, [])
 
-    def test_enable_reports_mount_failure(self):
+    def test_enable_reports_write_failure(self):
         fake_disk(self.root)
 
-        def mount(target):
-            raise subprocess.CalledProcessError(32, "mount")
-        msg = trim.enable_unmap("sda", self.block, self.rw, mount=mount, umount=self.umount)
-        self.assertTrue(msg.startswith("cannot enable TRIM on sda"))
+        def write(*_args):
+            raise OSError("mount: permission denied")
+        msg = trim.enable_unmap("sda", self.block, write=write)
+        self.assertEqual(msg, "cannot enable TRIM on sda: mount: permission denied")
+
+    def test_limit_stays_below_what_the_drive_takes(self):
+        fake_disk(self.root)
+        # ASMedia: 4194240 blocks (just under 2 GiB) - the kernel would send 4 GiB
+        self.assertEqual(trim.unmap_limit("sda", 4194240, self.block), 1 << 30)
+        self.assertEqual(trim.unmap_limit("sda", 0, self.block), 1 << 30)            # not reported
+        self.assertEqual(trim.unmap_limit("sda", 65535, self.block), 31 << 20)       # whole MiB
+        self.assertEqual(trim.unmap_limit("sda", 128, self.block), 65536)            # below 1 MiB: as is
+        with open(os.path.join(self.block, "sda", "queue", "logical_block_size"), "w") as fh:
+            fh.write("4096\n")
+        self.assertEqual(trim.unmap_limit("sda", 65535, self.block), 255 << 20)
+
+    def test_write_uses_a_private_mount_namespace(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return FakeProcess(1, "", "mount: denied")
+        with mock.patch.object(trim.subprocess, "run", run), \
+                mock.patch.object(trim, "SYSFS_RW", os.path.join(self.root, "rw")):
+            with self.assertRaisesRegex(OSError, "denied"):
+                trim._write_sysfs("a/mode", "a/limit", 5)
+        self.assertEqual(calls[0][:5], ["unshare", "--mount", "--propagation", "private", "--"])
+        self.assertEqual(calls[0][-3:], ["a/mode", "a/limit", "5"])
+
+    def _run_script(self, limit_writable):
+        """The real shell script on plain files; only mount is replaced."""
+        for name in ("mode", "limit"):
+            open(os.path.join(self.root, name), "w").close()
+        if not limit_writable:
+            os.unlink(os.path.join(self.root, "limit"))
+            os.mkdir(os.path.join(self.root, "limit"))
+        script = "mount() { :; }\n" + trim._ENABLE_SCRIPT
+        done = subprocess.run(["/bin/sh", "-c", script, "trim", self.root, "mode", "limit", "1024"],
+                              capture_output=True, text=True)
+        with open(os.path.join(self.root, "mode")) as fh:
+            return done.returncode, fh.read()
+
+    def test_script_writes_both_values(self):
+        self.assertEqual(self._run_script(True), (0, "unmap"))
+        with open(os.path.join(self.root, "limit")) as fh:
+            self.assertEqual(fh.read(), "1024")
+
+    def test_script_switches_back_when_the_limit_fails(self):
+        self.assertEqual(self._run_script(False), (1, "full"))
 
     def test_prepare_hook_adds_fields_to_result(self):
         path = os.path.join(self.root, "results.json")

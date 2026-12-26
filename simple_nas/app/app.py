@@ -810,6 +810,8 @@ def get_proc_mounts_fstypes():
     return out
 
 LSBLK_TIMEOUT = 10
+LSBLK_DISK_TIMEOUT = 4     # seconds per disk once one of them has stopped answering
+_HANG_TTL = 15             # seconds; how long a list with a hanging disk is reused
 _PROBE_CACHE = {}          # dev_path -> (time, fstype)
 _PROBE_TTL = 30            # seconds; /api/drives is polled, a probe may take 9 s on a dead drive
 
@@ -858,18 +860,107 @@ def _probe_fstype_uncached(dev_path):
         pass
     return None
 
-def list_block_devices():
+_LSBLK_LOCK = threading.Lock()
+_LSBLK_LEFT = {}           # disk ("" = all) -> lsblk process still stuck on a hanging disk
+_HANG = {"active": False, "time": 0.0, "devices": []}
+
+
+def _lsblk(timeout, disk=None):
+    """lsblk's device list. Raises TimeoutExpired without waiting any longer: a
+    process stuck on a hanging disk cannot be killed until the disk answers, and
+    subprocess.run() would block the web interface for just as long."""
+    cmd = ["lsblk", "-J", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,VENDOR,HOTPLUG,RM"]
+    proc = subprocess.Popen(cmd + ([f"/dev/{disk}"] if disk else []),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
-        result = subprocess.run(
-            ["lsblk", "-J", "-o",
-             "NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT,UUID,MODEL,VENDOR,HOTPLUG,RM"],
-            capture_output=True, text=True, check=True, timeout=LSBLK_TIMEOUT)
-        return json.loads(result.stdout).get("blockdevices", [])
+        out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        print(f"[DRIVES] lsblk antwortet nicht innerhalb von {LSBLK_TIMEOUT} s (haengendes Laufwerk?)", flush=True)
+        proc.kill()
+        proc.stdout.close()
+        _LSBLK_LEFT[disk or ""] = proc
+        raise
+    return json.loads(out).get("blockdevices", []) if proc.returncode == 0 else []
+
+
+def _sys_text(*parts):
+    try:
+        with open(os.path.join("/sys/block", *parts)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _real_disks():
+    """Disks with hardware behind them (no zram, loop, md ...), from /sys only."""
+    try:
+        return sorted(n for n in os.listdir("/sys/block") if os.path.exists(f"/sys/block/{n}/device"))
+    except OSError:
         return []
-    except Exception:
-        return []
+
+
+def _lsblk_size(sectors):
+    """512-byte sectors in the style of lsblk ("3.6T")."""
+    try:
+        value = int(sectors) * 512
+    except ValueError:
+        return "?"
+    for unit in ("B", "K", "M", "G", "T"):
+        if value < 1024 or unit == "T":
+            return f"{value:.1f}".rstrip("0").rstrip(".") + unit
+        value /= 1024
+
+
+def _device_from_sysfs(disk):
+    """What the kernel knows about a disk without asking it - for one that hangs."""
+    mounted = _mounted_paths()
+
+    def entry(name, kind, *sub):
+        return {"name": name, "type": kind, "size": _lsblk_size(_sys_text(disk, *sub, "size")),
+                "mountpoint": mounted.get(f"/dev/{name}"), "not_responding": True}
+    d = entry(disk, "disk")
+    d.update(model=_sys_text(disk, "device", "model") or None, vendor=_sys_text(disk, "device", "vendor") or None,
+             rm=_sys_text(disk, "removable"))
+    d["children"] = [entry(p, "part", p) for p in _kernel_partitions(disk)]
+    return d
+
+
+def list_block_devices():
+    """All drives as lsblk lists them. If one hangs, the others are still listed
+    normally and that one comes from /sys, marked "not_responding"."""
+    with _LSBLK_LOCK:
+        for key in [k for k, p in _LSBLK_LEFT.items() if p.poll() is not None]:
+            _LSBLK_LEFT.pop(key)
+        if not _HANG["active"]:
+            try:
+                return _lsblk(LSBLK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                print(f"[DRIVES] lsblk antwortet nicht innerhalb von {LSBLK_TIMEOUT} s (haengendes Laufwerk?)",
+                      flush=True)
+            except Exception:
+                return []
+        elif time.time() - _HANG["time"] < _HANG_TTL:
+            return _HANG["devices"]
+
+        def ask(disk):
+            if disk in _LSBLK_LEFT:      # the last question is still unanswered, do not pile up more
+                return [_device_from_sysfs(disk)]
+            try:
+                return _lsblk(LSBLK_DISK_TIMEOUT, disk)
+            except subprocess.TimeoutExpired:
+                return [_device_from_sysfs(disk)]
+            except Exception:
+                return []
+        from concurrent.futures import ThreadPoolExecutor
+        disks = _real_disks()
+        with ThreadPoolExecutor(max_workers=max(1, len(disks))) as pool:
+            devices = [d for found in pool.map(ask, disks) for d in found]
+        stuck = [d["name"] for d in devices if d.get("not_responding")]
+        before = [d["name"] for d in _HANG["devices"] if d.get("not_responding")]
+        if stuck != before:
+            print("[DRIVES] " + (f"antwortet nicht: {', '.join(stuck)}" if stuck else "alle Laufwerke antworten wieder"),
+                  flush=True)
+        _HANG.update(active=bool(stuck), time=time.time(), devices=devices if stuck else [])
+        return devices
 
 def flatten_devices(devices, parent=None, mounted_fs=None, mem_fs=None):
     if mounted_fs is None:
@@ -899,7 +990,8 @@ def flatten_devices(devices, parent=None, mounted_fs=None, mem_fs=None):
         fstype = dev.get("fstype")
         if not fstype: fstype = mounted_fs.get(name)
         if not fstype: fstype = mem_fs.get(name)
-        if not fstype and dev.get("type") == "part":
+        hangs = bool(dev.get("not_responding"))
+        if not fstype and dev.get("type") == "part" and not hangs:
             fstype = probe_fstype(f"/dev/{name}")
         d = {
             "name": name, "path": f"/dev/{name}",
@@ -911,6 +1003,7 @@ def flatten_devices(devices, parent=None, mounted_fs=None, mem_fs=None):
             "vendor": dev.get("vendor") or (parent.get("vendor") if parent else None),
             "removable": dev.get("rm") == "1" or dev.get("hotplug") == "1",
             "parent": parent.get("name") if parent else None,
+            "not_responding": hangs,
         }
         result.append(d)
         for child in dev.get("children", []):
@@ -1064,6 +1157,8 @@ def api_drive_smart(name):
         parent = re.sub(r"(p?\d+)$", "", name)
     if parent.startswith(("zram", "loop", "ram")):
         return jsonify({"error": "kein SMART für virtuelle Geräte"}), 400
+    if any(d["name"] == name and d.get("not_responding") for d in devices):
+        return jsonify({"error": "Platte antwortet gerade nicht – SMART später erneut abfragen"}), 409
     hit = _SMART_CACHE.get(parent)
     if hit and time.time() - hit[0] < _SMART_CACHE_TTL and not request.args.get("force"):
         return jsonify(hit[1])
@@ -1209,6 +1304,8 @@ def _trim_targets():
     targets = {}
     for d in flatten_devices(list_block_devices()):
         mountpoint = d.get("mountpoint")
+        if d.get("not_responding"):
+            continue
         if mountpoint and d.get("name") not in system_devs and mountpoint in writable:
             targets[mountpoint] = d.get("parent") or d.get("name")
     return targets
@@ -3939,7 +4036,17 @@ def _launch_sandbox(host, port, export):
     sharesandbox.write_options(DATA_DIR, sharesandbox.curate_options(
         _opt, {"share_bind": host, "share_port": port}))
     env = dict(os.environ, SHARE_DATA_DIR="/data", TMPDIR="/data/tmp")
-    cmd = ["unshare", "--mount", "--propagation", "private", "--", "/bin/sh", "/app/share_jail.sh"]
+    # Mount events only reach the sandbox ("slave") if our own mounts are shared.
+    # With a private copy an unmounted drive stayed mounted in there: formatting
+    # failed with "in use", and drives mounted later were missing on the site.
+    try:
+        rc = subprocess.run(["mount", "--make-rshared", "/"], capture_output=True, text=True, timeout=10)
+        if rc.returncode != 0:
+            print(f"[SHARE] mount --make-rshared: {rc.stderr.strip()} - Aushaengen erreicht die Sandbox nicht",
+                  flush=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[SHARE] mount --make-rshared: {e}", flush=True)
+    cmd = ["unshare", "--mount", "--propagation", "slave", "--", "/bin/sh", "/app/share_jail.sh"]
     try:
         proc = subprocess.Popen(cmd, env=env)
     except OSError as e:

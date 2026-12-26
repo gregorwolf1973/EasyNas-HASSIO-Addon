@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.25.1
+**Ausgehaengte Laufwerke sind wirklich frei, TRIM an ASMedia-Adaptern, haengende Laufwerke bleiben sichtbar**
+- **Aushaengen gibt das Laufwerk frei.** Bei eingeschalteten Freigabe-Links hielt der abgeschottete Dienst der oeffentlichen Seite ein ausgehaengtes Laufwerk weiter fest, bis das Add-on neu startete. Formatieren scheiterte so lange mit "in use" oder "Resource busy". Jetzt folgt der Dienst dem Ein- und Aushaengen. Laeuft gerade ein Download von dem Laufwerk, meldet das Aushaengen "belegt", statt es still weiter zu benutzen.
+- **Freigabe-Links auf spaeter eingehaengte Laufwerke gehen sofort.** Bisher sah der Dienst nur Laufwerke, die beim Start des Add-ons schon eingehaengt waren.
+- **TRIM ueber USB (`trim_usb_unmap`) klappt auch an ASMedia-Adaptern.** Linux schickte bis zu 4 GiB je Befehl, diese Adapter nehmen aber nur knapp 2 GiB an. Der erste zu grosse Befehl schlug fehl, danach schaltete Linux TRIM wieder ab. Simple NAS begrenzt die Befehle jetzt auf 1 GiB oder weniger, je nachdem, was das Laufwerk meldet. Wer den Fehler schon hatte: Laufwerk einmal neu anstecken oder Home Assistant OS neu starten.
+- **Antwortet ein Laufwerk nicht, verschwinden nicht mehr alle aus der Liste.** Bisher zeigte die Oberflaeche dann "Keine Laufwerke". Jetzt erscheinen die anderen normal, das haengende traegt den Hinweis "antwortet nicht" und wird nicht mit SMART- oder TRIM-Abfragen zusaetzlich belastet. Haengende Abfragen blockieren die Oberflaeche nicht mehr.
+
 ## 3.25.0
 **NTFS-Laufwerke nach einem Stromausfall reparieren** (Issue #22)
 - Neue Option `ntfs_auto_recover` (Standard: aus). Faellt der Strom aus, bleibt ein eingehaengtes NTFS-Laufwerk als "dirty" markiert. Der schnelle Kernel-Treiber `ntfs3` verweigert es dann; Simple NAS konnte es nur noch mit dem langsamen `ntfs-3g` oder gar nicht einhaengen. Mit der Option laeuft in diesem Fall einmal `ntfsfix -d`, danach wird wieder `ntfs3` benutzt.

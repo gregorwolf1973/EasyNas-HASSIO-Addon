@@ -183,6 +183,10 @@ Simple NAS automatically resolves `/dev/sdX` device names to their stable `/dev/
 
 **Supported filesystems:** what the Home Assistant OS kernel can read – ext2/3/4, FAT/vfat, NTFS (kernel driver ntfs3, otherwise ntfs-3g), exFAT and a few more. **XFS is not supported:** the Home Assistant OS kernel does not contain it, and an add-on cannot add kernel modules. Mounting such a drive ends with a clear message; copy the data off on another computer and format the drive as ext4 (Drives tab → Format). **Macs, iPhones and exFAT/FAT:** these drives cannot store extended attributes, where Samba normally keeps the Finder metadata and other named streams. Simple NAS keeps the named streams of such shares in a separate store instead (`streams_depot`), so the iOS Files app can write there (without named streams it opens every file read-only), and resource forks go to `._*` companion files next to the file. The store starts empty with every add-on start, because exFAT/FAT give files new inode numbers on every load: Finder metadata such as tags does not survive a restart on these drives. The `._*` files are visible to Windows/Linux users. ext4 keeps everything and the folders tidier.
 
+### "Not responding" in the drive list
+
+If a drive stops answering, the other drives are still listed normally and this one is marked **not responding**. Simple NAS then shows what Linux already knows about it (name, size, partitions, mount point) and sends it no SMART or TRIM requests. The mark disappears by itself once the drive answers again. It can simply be very busy; if it happens often, check the cable, the USB adapter, the power supply and the drive itself.
+
 ### NTFS after a power cut
 
 If the power fails while an NTFS drive is mounted, the drive stays marked as *dirty*. The kernel driver `ntfs3` refuses to mount such a drive. Depending on the state of the drive, Simple NAS then falls back to the much slower `ntfs-3g`, or the drive cannot be mounted at all (`$MFTMirr does not match $MFT`). The add-on log says `ntfs3 refused ...`.
@@ -206,7 +210,7 @@ TRIM tells an SSD which blocks are free, which helps it keep its speed and lifet
 
 The system disk is never touched. **Not every USB adapter passes TRIM through to the SSD.** In that case the button tells you so and nothing has happened to your data; many adapters simply do not support it. Hard disks do not use TRIM.
 
-**USB adapters that support TRIM but are not enabled:** Many enclosures (for example with Realtek RTL9210/RTL9210B or ASMedia chips) report UNMAP support, but Linux leaves TRIM switched off for USB drives (`provisioning_mode` stays `full`). If the TRIM button says it is not available and the drive reports UNMAP support, the message suggests enabling the `trim_usb_unmap` option. With the option on, Simple NAS switches such drives to `provisioning_mode = unmap` right before each TRIM run, then runs `fstrim`. The setting lasts until the drive is reconnected or HA restarts and is applied again on the next run. Use it at your own risk and make a backup first; a few adapters claim UNMAP support but handle it incorrectly. The add-on log shows `TRIM enabled on sdX` when it worked.
+**USB adapters that support TRIM but are not enabled:** Many enclosures (for example with Realtek RTL9210/RTL9210B or ASMedia chips) report UNMAP support, but Linux leaves TRIM switched off for USB drives (`provisioning_mode` stays `full`). If the TRIM button says it is not available and the drive reports UNMAP support, the message suggests enabling the `trim_usb_unmap` option. With the option on, Simple NAS switches such drives to `provisioning_mode = unmap` right before each TRIM run, then runs `fstrim`. The setting lasts until the drive is reconnected or HA restarts and is applied again on the next run. TRIM requests are limited to 1 GiB, or less if the drive reports a lower limit, because some adapters (ASMedia) reject the larger ones Linux would send. Use it at your own risk and make a backup first; a few adapters claim UNMAP support but handle it incorrectly. The add-on log shows `TRIM enabled on sdX` when it worked.
 
 **Adapters that hide whether they can TRIM:** Some adapters run with the older `usb-storage` driver instead of `uas`. Linux then does not read the drive's VPD pages, so it cannot tell whether the drive supports UNMAP, and the TRIM message says so. With `trim_usb_unmap` on, Simple NAS asks the drive directly with a read-only SCSI INQUIRY before each TRIM run and switches TRIM on if the drive reports UNMAP support. If TRIM is not switched on, the add-on log explains why, for example:
 
@@ -448,6 +452,8 @@ The add-on as a whole runs as root with `full_access` for its drive management, 
 - `share_sandbox: auto` (default) uses the sandbox and, if it cannot be set up on your system, falls back to running the site in the main process (the pre-3.8 behaviour) so the site is never left down.
 - `share_sandbox: on` requires the sandbox: if it cannot start, the public site stays off rather than running unconfined.
 - `share_sandbox: off` runs it in the main process, as before.
+
+Drives you mount or unmount while the add-on is running are followed into the sandbox. Unmounting reports "busy" while someone is downloading from the drive.
 
 The sandbox needs `unshare` and `setpriv` (both present in the image) and Protection Mode off (as the rest of the add-on already does). The admin UI keeps full function: it reads the worker's lock-outs and access log through small files and passes unlock requests back the same way.
 
